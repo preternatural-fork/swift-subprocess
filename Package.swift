@@ -22,7 +22,8 @@ dep.append(
 var defaultTraits: Set<String> = ["SubprocessFoundation"]
 #if compiler(>=6.2)
 // Enable SubprocessSpan when Span is available
-defaultTraits.insert("SubprocessSpan")
+// defaultTraits.insert("SubprocessSpan")
+// TODO: Re-enable when Xcode 26 is unfucked
 #endif
 
 let packageSwiftSettings: [SwiftSetting] = [

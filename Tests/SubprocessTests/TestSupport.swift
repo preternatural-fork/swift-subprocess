@@ -17,6 +17,17 @@ import Foundation
 import FoundationEssentials
 #endif
 
+import Testing
+import Subprocess
+
+// Workaround: https://github.com/swiftlang/swift-testing/issues/543
+internal func _require<T: ~Copyable>(_ value: consuming T?) throws -> T {
+    guard let value else {
+        throw SubprocessError.UnderlyingError(rawValue: .max)
+    }
+    return value
+}
+
 internal func randomString(length: Int, lettersOnly: Bool = false) -> String {
     let letters: String
     if lettersOnly {
@@ -25,6 +36,15 @@ internal func randomString(length: Int, lettersOnly: Bool = false) -> String {
         letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
     }
     return String((0..<length).map { _ in letters.randomElement()! })
+}
+
+internal func randomData(count: Int) -> [UInt8] {
+    return Array(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+        for i in 0..<count {
+            buffer[i] = UInt8.random(in: 0...255)
+        }
+        initializedCount = count
+    }
 }
 
 internal func directory(_ lhs: String, isSameAs rhs: String) -> Bool {
@@ -41,4 +61,14 @@ internal func directory(_ lhs: String, isSameAs rhs: String) -> Bool {
     }
 
     return canonicalLhs == canonicalRhs
+}
+
+extension Trait where Self == ConditionTrait {
+    /// This test requires bash to run (instead of sh)
+    public static var requiresBash: Self {
+        enabled(
+            if: (try? Executable.name("bash").resolveExecutablePath(in: .inherit)) != nil,
+            "This test requires bash (install `bash` package on Linux/BSD)"
+        )
+    }
 }

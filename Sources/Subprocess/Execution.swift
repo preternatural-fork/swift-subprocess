@@ -24,7 +24,7 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #elseif canImport(WinSDK)
-import WinSDK
+@preconcurrency import WinSDK
 #endif
 
 /// An object that represents a subprocess that has been
@@ -34,23 +34,11 @@ public struct Execution: Sendable {
     /// The process identifier of the current execution
     public let processIdentifier: ProcessIdentifier
 
-    #if os(Windows)
-    internal let consoleBehavior: PlatformOptions.ConsoleBehavior
-
-    init(
-        processIdentifier: ProcessIdentifier,
-        consoleBehavior: PlatformOptions.ConsoleBehavior
-    ) {
-        self.processIdentifier = processIdentifier
-        self.consoleBehavior = consoleBehavior
-    }
-    #else
     init(
         processIdentifier: ProcessIdentifier
     ) {
         self.processIdentifier = processIdentifier
     }
-    #endif  // os(Windows)
 }
 
 // MARK: - Output Capture

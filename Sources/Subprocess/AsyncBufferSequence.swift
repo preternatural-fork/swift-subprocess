@@ -19,43 +19,57 @@
 internal import Dispatch
 #endif
 
-public struct AsyncBufferSequence: AsyncSequence, Sendable {
+/// A synchronous sequence of buffers used to stream output from subprocess.
+public struct AsyncBufferSequence: AsyncSequence, @unchecked Sendable {
+    /// The failure type for the asynchronous sequence.
     public typealias Failure = any Swift.Error
+    /// The element type for the asynchronous sequence.
     public typealias Element = Buffer
 
-    #if os(Windows)
-    internal typealias DiskIO = FileDescriptor
-    #else
+    #if SUBPROCESS_ASYNCIO_DISPATCH
     internal typealias DiskIO = DispatchIO
+    #elseif canImport(WinSDK)
+    internal typealias DiskIO = HANDLE
+    #else
+    internal typealias DiskIO = FileDescriptor
     #endif
 
+    /// Iterator for `AsyncBufferSequence`.
     @_nonSendable
     public struct Iterator: AsyncIteratorProtocol {
+        /// The element type for the iterator.
         public typealias Element = Buffer
 
         private let diskIO: DiskIO
+        private let preferredBufferSize: Int
         private var buffer: [Buffer]
 
-        internal init(diskIO: DiskIO) {
+        internal init(diskIO: DiskIO, preferredBufferSize: Int?) {
             self.diskIO = diskIO
             self.buffer = []
+            self.preferredBufferSize = preferredBufferSize ?? readBufferSize
         }
 
+        /// Retrieve the next buffer in the sequence, or `nil` if
+        /// the sequence has ended.
         public mutating func next() async throws -> Buffer? {
             // If we have more left in buffer, use that
             guard self.buffer.isEmpty else {
                 return self.buffer.removeFirst()
             }
             // Read more data
-            let data = try await self.diskIO.read(
-                upToLength: readBufferSize
+            let data = try await AsyncIO.shared.read(
+                from: self.diskIO,
+                upTo: self.preferredBufferSize
             )
             guard let data else {
                 // We finished reading. Close the file descriptor now
-                #if os(Windows)
-                try self.diskIO.close()
+                #if SUBPROCESS_ASYNCIO_DISPATCH
+                try _safelyClose(.dispatchIO(self.diskIO))
+                #elseif canImport(WinSDK)
+                try _safelyClose(.handle(self.diskIO))
                 #else
-                self.diskIO.close()
+                try _safelyClose(.fileDescriptor(self.diskIO))
                 #endif
                 return nil
             }
@@ -72,18 +86,37 @@ public struct AsyncBufferSequence: AsyncSequence, Sendable {
     }
 
     private let diskIO: DiskIO
+    private let preferredBufferSize: Int?
 
-    internal init(diskIO: DiskIO) {
+    internal init(diskIO: DiskIO, preferredBufferSize: Int?) {
         self.diskIO = diskIO
+        self.preferredBufferSize = preferredBufferSize
     }
 
+    /// Creates a iterator for this asynchronous sequence.
     public func makeAsyncIterator() -> Iterator {
-        return Iterator(diskIO: self.diskIO)
+        return Iterator(
+            diskIO: self.diskIO,
+            preferredBufferSize: self.preferredBufferSize
+        )
     }
 
-    // [New API: 0.0.1]
+    /// Creates a line sequence to iterate through this `AsyncBufferSequence` line by line.
+    public func lines() -> LineSequence<UTF8> {
+        return LineSequence(
+            underlying: self,
+            encoding: UTF8.self,
+            bufferingPolicy: .maxLineLength(128 * 1024)
+        )
+    }
+
+    /// Creates a line sequence to iterate through a `AsyncBufferSequence` line by line.
+    /// - Parameters:
+    ///   - encoding: The taget encoding to encoding Strings to
+    ///   - bufferingPolicy: How should back-pressure be handled
+    /// - Returns: A `LineSequence` to iterate though this `AsyncBufferSequence` line by line
     public func lines<Encoding: _UnicodeEncoding>(
-        encoding: Encoding.Type = UTF8.self,
+        encoding: Encoding.Type,
         bufferingPolicy: LineSequence<Encoding>.BufferingPolicy = .maxLineLength(128 * 1024)
     ) -> LineSequence<Encoding> {
         return LineSequence(underlying: self, encoding: encoding, bufferingPolicy: bufferingPolicy)
@@ -92,20 +125,27 @@ public struct AsyncBufferSequence: AsyncSequence, Sendable {
 
 // MARK: - LineSequence
 extension AsyncBufferSequence {
-    // [New API: 0.0.1]
+    /// Line sequence parses and splits an asynchronous sequence of buffers into lines.
+    ///
+    /// It is the preferred method to convert `Buffer` to `String`
     public struct LineSequence<Encoding: _UnicodeEncoding>: AsyncSequence, Sendable {
+        /// The element type for the asynchronous sequence.
         public typealias Element = String
 
         private let base: AsyncBufferSequence
         private let bufferingPolicy: BufferingPolicy
 
+        /// The iterator for line sequence.
         public struct AsyncIterator: AsyncIteratorProtocol {
+            /// The element type for this Iterator.
             public typealias Element = String
 
             private var source: AsyncBufferSequence.AsyncIterator
             private var buffer: [Encoding.CodeUnit]
+            private var underlyingBuffer: [Encoding.CodeUnit]
+            private var underlyingBufferIndex: Array<Encoding.CodeUnit>.Index
+            private var leftover: Encoding.CodeUnit?
             private var eofReached: Bool
-            private var startIndex: Int
             private let bufferingPolicy: BufferingPolicy
 
             internal init(
@@ -114,11 +154,14 @@ extension AsyncBufferSequence {
             ) {
                 self.source = underlyingIterator
                 self.buffer = []
+                self.underlyingBuffer = []
+                self.underlyingBufferIndex = self.underlyingBuffer.startIndex
+                self.leftover = nil
                 self.eofReached = false
-                self.startIndex = 0
                 self.bufferingPolicy = bufferingPolicy
             }
 
+            /// Retrieves the next line, or returns nil if the sequence ends.
             public mutating func next() async throws -> String? {
 
                 func loadBuffer() async throws -> [Encoding.CodeUnit]? {
@@ -130,17 +173,7 @@ extension AsyncBufferSequence {
                         self.eofReached = true
                         return nil
                     }
-                    #if os(Windows)
-                    // Cast data to CodeUnit type
-                    let result = buffer.withUnsafeBytes { ptr in
-                        return Array(
-                            UnsafeBufferPointer<Encoding.CodeUnit>(
-                                start: ptr.bindMemory(to: Encoding.CodeUnit.self).baseAddress!,
-                                count: ptr.count / MemoryLayout<Encoding.CodeUnit>.size
-                            )
-                        )
-                    }
-                    #else
+                    #if SUBPROCESS_ASYNCIO_DISPATCH
                     // Unfortunately here we _have to_ copy the bytes out because
                     // DispatchIO (rightfully) reuses buffer, which means `buffer.data`
                     // has the same address on all iterations, therefore we can't directly
@@ -155,27 +188,53 @@ extension AsyncBufferSequence {
                             UnsafeBufferPointer(start: ptr.baseAddress?.assumingMemoryBound(to: Encoding.CodeUnit.self), count: elementCount)
                         )
                     }
-
+                    #else
+                    // Cast data to CodeUnit type
+                    let result = buffer.withUnsafeBytes { ptr in
+                        return ptr.withMemoryRebound(to: Encoding.CodeUnit.self) { codeUnitPtr in
+                            return Array(codeUnitPtr)
+                        }
+                    }
                     #endif
                     return result.isEmpty ? nil : result
                 }
 
-                func yield(at endIndex: Int) -> String? {
+                func yield() -> String? {
                     defer {
-                        self.buffer.removeFirst(endIndex)
-                        self.startIndex = 0
+                        self.buffer.removeAll(keepingCapacity: true)
                     }
                     if self.buffer.isEmpty {
                         return nil
                     }
-                    return String(decoding: self.buffer[0 ..< endIndex], as: Encoding.self)
+                    return String(decoding: self.buffer, as: Encoding.self)
+                }
+
+                func nextFromSource() async throws -> Encoding.CodeUnit? {
+                    if underlyingBufferIndex >= underlyingBuffer.count {
+                        guard let buf = try await loadBuffer() else {
+                            return nil
+                        }
+                        underlyingBuffer = buf
+                        underlyingBufferIndex = buf.startIndex
+                    }
+                    let result = underlyingBuffer[underlyingBufferIndex]
+                    underlyingBufferIndex = underlyingBufferIndex.advanced(by: 1)
+                    return result
+                }
+
+                func nextCodeUnit() async throws -> Encoding.CodeUnit? {
+                    defer { leftover = nil }
+                    if let leftover = leftover {
+                        return leftover
+                    }
+                    return try await nextFromSource()
                 }
 
                 // https://en.wikipedia.org/wiki/Newline#Unicode
-                let lineFeed            = Encoding.CodeUnit(0x0A)
+                let lineFeed = Encoding.CodeUnit(0x0A)
                 /// let verticalTab     = Encoding.CodeUnit(0x0B)
                 /// let formFeed        = Encoding.CodeUnit(0x0C)
-                let carriageReturn      = Encoding.CodeUnit(0x0D)
+                let carriageReturn = Encoding.CodeUnit(0x0D)
                 // carriageReturn + lineFeed
                 let newLine1: Encoding.CodeUnit
                 let newLine2: Encoding.CodeUnit
@@ -187,24 +246,24 @@ extension AsyncBufferSequence {
                 let paragraphSeparator3: Encoding.CodeUnit
                 switch Encoding.CodeUnit.self {
                 case is UInt8.Type:
-                    newLine1            = Encoding.CodeUnit(0xC2)
-                    newLine2            = Encoding.CodeUnit(0x85)
+                    newLine1 = Encoding.CodeUnit(0xC2)
+                    newLine2 = Encoding.CodeUnit(0x85)
 
-                    lineSeparator1      = Encoding.CodeUnit(0xE2)
-                    lineSeparator2      = Encoding.CodeUnit(0x80)
-                    lineSeparator3      = Encoding.CodeUnit(0xA8)
+                    lineSeparator1 = Encoding.CodeUnit(0xE2)
+                    lineSeparator2 = Encoding.CodeUnit(0x80)
+                    lineSeparator3 = Encoding.CodeUnit(0xA8)
 
                     paragraphSeparator1 = Encoding.CodeUnit(0xE2)
                     paragraphSeparator2 = Encoding.CodeUnit(0x80)
                     paragraphSeparator3 = Encoding.CodeUnit(0xA9)
                 case is UInt16.Type, is UInt32.Type:
                     // UTF16 and UTF32 use one byte for all
-                    newLine1            = Encoding.CodeUnit(0x0085)
-                    newLine2            = Encoding.CodeUnit(0x0085)
+                    newLine1 = Encoding.CodeUnit(0x0085)
+                    newLine2 = Encoding.CodeUnit(0x0085)
 
-                    lineSeparator1      = Encoding.CodeUnit(0x2028)
-                    lineSeparator2      = Encoding.CodeUnit(0x2028)
-                    lineSeparator3      = Encoding.CodeUnit(0x2028)
+                    lineSeparator1 = Encoding.CodeUnit(0x2028)
+                    lineSeparator2 = Encoding.CodeUnit(0x2028)
+                    lineSeparator3 = Encoding.CodeUnit(0x2028)
 
                     paragraphSeparator1 = Encoding.CodeUnit(0x2029)
                     paragraphSeparator2 = Encoding.CodeUnit(0x2029)
@@ -213,98 +272,74 @@ extension AsyncBufferSequence {
                     fatalError("Unknown encoding type \(Encoding.self)")
                 }
 
-                while true {
-                    // Step 1: Load more buffer if needed
-                    if self.startIndex >= self.buffer.count {
-                        guard let nextBuffer = try await loadBuffer() else {
-                            // We have no more data
-                            // Return the remaining data
-                            return yield(at: self.buffer.count)
-                        }
-                        self.buffer += nextBuffer
+                while let first = try await nextCodeUnit() {
+                    // Throw if we exceed max line length
+                    if case .maxLineLength(let maxLength) = self.bufferingPolicy, buffer.count >= maxLength {
+                        throw SubprocessError(
+                            code: .init(.streamOutputExceedsLimit(maxLength)),
+                            underlyingError: nil
+                        )
                     }
-                    // Step 2: Iterate through buffer to find next line
-                    var currentIndex: Int = self.startIndex
-                    for index in self.startIndex ..< self.buffer.count {
-                        currentIndex = index
-                        // Throw if we exceed max line length
-                        if case .maxLineLength(let maxLength) = self.bufferingPolicy,
-                           currentIndex >= maxLength {
-                            throw SubprocessError(
-                                code: .init(.streamOutputExceedsLimit(maxLength)),
-                                underlyingError: nil
-                            )
+
+                    buffer.append(first)
+                    switch first {
+                    case carriageReturn:
+                        // Swallow up any subsequent LF
+                        guard let next = try await nextFromSource() else {
+                            return yield() // if we ran out of bytes, the last byte was a CR
                         }
-                        let byte = self.buffer[currentIndex]
-                        switch byte {
-                        case carriageReturn:
-                            // Swallow any subsequent lineFeed if there is one
-                            var targetIndex = currentIndex
-                            if (currentIndex + 1) < self.buffer.count, self.buffer[currentIndex + 1] == lineFeed {
-                                targetIndex = currentIndex + 1
-                            }
-                            guard let result = yield(at: targetIndex + 1) else {
-                                continue
-                            }
-                            return result
-                        case lineFeed ..< carriageReturn:
-                            guard let result = yield(at: currentIndex + 1) else {
-                                continue
-                            }
-                            return result
-                        case newLine1:
-                            var targetIndex = currentIndex
-                            if Encoding.CodeUnit.self is UInt8.Type {
-                                // For UTF8, look for the next 0x85 byte
-                                guard (targetIndex + 1) < self.buffer.count,
-                                      self.buffer[targetIndex + 1] == newLine2 else {
-                                    // Not a valid new line. Keep looking
-                                    continue
-                                }
-                                // Swallow 0x85 byte
-                                targetIndex += 1
-                            }
-                            guard let result = yield(at: targetIndex + 1) else {
-                                continue
-                            }
-                            return result
-                        case lineSeparator1, paragraphSeparator1:
-                            var targetIndex = currentIndex
-                            if Encoding.CodeUnit.self is UInt8.Type {
-                                // For UTF8, look for the next byte
-                                guard (targetIndex + 1) < self.buffer.count,
-                                      self.buffer[targetIndex + 1] == lineSeparator2 ||
-                                      self.buffer[targetIndex + 1] == paragraphSeparator2 else {
-                                    // Not a valid new line. Keep looking
-                                    continue
-                                }
-                                // Swallow next byte
-                                targetIndex += 1
-                                // Look for the final byte
-                                guard (targetIndex + 1) < self.buffer.count,
-                                      (self.buffer[targetIndex + 1] == lineSeparator3 ||
-                                       self.buffer[targetIndex + 1] == paragraphSeparator3) else {
-                                    // Not a valid new line. Keep looking
-                                    continue
-                                }
-                                // Swallow 0xA8 (or 0xA9) byte
-                                targetIndex += 1
-                            }
-                            guard let result = yield(at: targetIndex + 1) else {
-                                continue
-                            }
-                            return result
-                        default:
-                            // Keep searching
+                        buffer.append(next)
+                        guard next == lineFeed else {
+                            // if the next character was not an LF, save it for the next iteration and still return a line
+                            leftover = buffer.removeLast()
+                            return yield()
+                        }
+                        return yield()
+                    case newLine1 where Encoding.CodeUnit.self is UInt8.Type: // this may be used to compose other UTF8 characters
+                        guard let next = try await nextFromSource() else {
+                            // technically invalid UTF8 but it should be repaired to "\u{FFFD}"
+                            return yield()
+                        }
+                        buffer.append(next)
+                        guard next == newLine2 else {
                             continue
                         }
+                        return yield()
+                    case lineSeparator1 where Encoding.CodeUnit.self is UInt8.Type,
+                        paragraphSeparator1 where Encoding.CodeUnit.self is UInt8.Type:
+                        // Try to read: 80 [A8 | A9].
+                        // If we can't, then we put the byte in the buffer for error correction
+                        guard let next = try await nextFromSource() else {
+                            return yield()
+                        }
+                        buffer.append(next)
+                        guard next == lineSeparator2 || next == paragraphSeparator2 else {
+                            continue
+                        }
+                        guard let fin = try await nextFromSource() else {
+                            return yield()
+                        }
+                        buffer.append(fin)
+                        guard fin == lineSeparator3 || fin == paragraphSeparator3 else {
+                            continue
+                        }
+                        return yield()
+                    case lineFeed..<carriageReturn, newLine1, lineSeparator1, paragraphSeparator1:
+                        return yield()
+                    default:
+                        continue
                     }
-                    // There is no new line in the buffer. Load more buffer and try again
-                    self.startIndex = currentIndex + 1
                 }
+
+                // Don't emit an empty newline when there is no more content (e.g. end of file)
+                if !buffer.isEmpty {
+                    return yield()
+                }
+                return nil
             }
         }
 
+        /// Creates a iterator for this line sequence.
         public func makeAsyncIterator() -> AsyncIterator {
             return AsyncIterator(
                 underlyingIterator: self.base.makeAsyncIterator(),
@@ -324,6 +359,7 @@ extension AsyncBufferSequence {
 }
 
 extension AsyncBufferSequence.LineSequence {
+    /// A strategy that handles the exhaustion of a buffer’s capacity.
     public enum BufferingPolicy: Sendable {
         /// Continue to add to the buffer, without imposing a limit
         /// on the number of buffered elements (line length).
@@ -346,7 +382,7 @@ private let _pageSize: Int = {
     Int(_subprocess_vm_size())
 }()
 #elseif canImport(WinSDK)
-import WinSDK
+@preconcurrency import WinSDK
 private let _pageSize: Int = {
     var sysInfo: SYSTEM_INFO = SYSTEM_INFO()
     GetSystemInfo(&sysInfo)
@@ -366,7 +402,7 @@ private let _pageSize: Int = Int(getpagesize())
 private let _pageSize: Int = Int(getpagesize())
 #elseif canImport(C)
 private let _pageSize: Int = Int(getpagesize())
-#endif  // canImport(Darwin)
+#endif // canImport(Darwin)
 
 @inline(__always)
 internal var readBufferSize: Int {

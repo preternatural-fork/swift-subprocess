@@ -6,25 +6,30 @@ import PackageDescription
 var dep: [Package.Dependency] = [
     .package(
         url: "https://github.com/apple/swift-system",
-        from: "1.4.2"
+        from: "1.5.0"
     )
 ]
 #if !os(Windows)
 dep.append(
     .package(
         url: "https://github.com/apple/swift-docc-plugin",
-        from: "1.4.3"
+        from: "1.4.5"
     ),
 )
 #endif
 
 // Enable SubprocessFoundation by default
 var defaultTraits: Set<String> = ["SubprocessFoundation"]
+
 #if compiler(>=6.2)
 // Enable SubprocessSpan when Span is available 
 // defaultTraits.insert("SubprocessSpan") 
 // TODO: Re-enable when Xcode 26 is unfucked
 #endif
+
+let packageSwiftSettings: [SwiftSetting] = [
+    .define("SUBPROCESS_ASYNCIO_DISPATCH", .when(platforms: [.macOS, .custom("freebsd"), .openbsd]))
+]
 
 let package = Package(
     name: "Subprocess",
@@ -51,13 +56,13 @@ let package = Package(
                 .product(name: "SystemPackage", package: "swift-system"),
             ],
             path: "Sources/Subprocess",
-            exclude: [ "CMakeLists.txt" ],
+            exclude: ["CMakeLists.txt"],
             swiftSettings: [
                 .enableExperimentalFeature("StrictConcurrency"),
                 .enableExperimentalFeature("NonescapableTypes"),
                 .enableExperimentalFeature("LifetimeDependence"),
                 .enableExperimentalFeature("Span"),
-            ]
+            ] + packageSwiftSettings
         ),
         .testTarget(
             name: "SubprocessTests",
@@ -68,8 +73,8 @@ let package = Package(
                 .product(name: "SystemPackage", package: "swift-system"),
             ],
             swiftSettings: [
-                .enableExperimentalFeature("Span"),
-            ]
+                .enableExperimentalFeature("Span")
+            ] + packageSwiftSettings
         ),
 
         .target(
@@ -86,7 +91,7 @@ let package = Package(
         .target(
             name: "_SubprocessCShims",
             path: "Sources/_SubprocessCShims",
-            exclude: [ "CMakeLists.txt" ]
+            exclude: ["CMakeLists.txt"]
         ),
     ]
 )

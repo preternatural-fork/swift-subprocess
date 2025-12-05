@@ -18,7 +18,7 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #elseif canImport(WinSDK)
-import WinSDK
+@preconcurrency import WinSDK
 #endif
 
 /// Error thrown from Subprocess
@@ -41,6 +41,8 @@ extension SubprocessError {
             case failedToWriteToSubprocess
             case failedToMonitorProcess
             case streamOutputExceedsLimit(Int)
+            case asyncIOFailed(String)
+            case outputBufferLimitExceeded(Int)
             // Signal
             case failedToSendSignal(Int32)
             // Windows Only
@@ -51,6 +53,7 @@ extension SubprocessError {
             case invalidWindowsPath(String)
         }
 
+        /// The numeric value of this code.
         public var value: Int {
             switch self.storage {
             case .spawnFailed:
@@ -67,18 +70,22 @@ extension SubprocessError {
                 return 5
             case .streamOutputExceedsLimit(_):
                 return 6
-            case .failedToSendSignal(_):
+            case .asyncIOFailed(_):
                 return 7
-            case .failedToTerminate:
+            case .outputBufferLimitExceeded(_):
                 return 8
-            case .failedToSuspend:
+            case .failedToSendSignal(_):
                 return 9
-            case .failedToResume:
+            case .failedToTerminate:
                 return 10
-            case .failedToCreatePipe:
+            case .failedToSuspend:
                 return 11
-            case .invalidWindowsPath(_):
+            case .failedToResume:
                 return 12
+            case .failedToCreatePipe:
+                return 13
+            case .invalidWindowsPath(_):
+                return 14
             }
         }
 
@@ -92,6 +99,7 @@ extension SubprocessError {
 
 // MARK: - Description
 extension SubprocessError: CustomStringConvertible, CustomDebugStringConvertible {
+    /// A textual representation of this subprocess error.
     public var description: String {
         switch self.code.storage {
         case .spawnFailed:
@@ -105,9 +113,13 @@ extension SubprocessError: CustomStringConvertible, CustomDebugStringConvertible
         case .failedToWriteToSubprocess:
             return "Failed to write bytes to the child process."
         case .failedToMonitorProcess:
-            return "Failed to monitor the state of child process with underlying error: \(self.underlyingError!)"
+            return "Failed to monitor the state of child process with underlying error: \(self.underlyingError.map { "\($0)" } ?? "nil")"
         case .streamOutputExceedsLimit(let limit):
             return "Failed to create output from current buffer because the output limit (\(limit)) was reached."
+        case .asyncIOFailed(let reason):
+            return "An error occurred within the AsyncIO subsystem: \(reason). Underlying error: \(self.underlyingError!)"
+        case .outputBufferLimitExceeded(let limit):
+            return "Output exceeds the limit of \(limit) bytes."
         case .failedToSendSignal(let signal):
             return "Failed to send signal \(signal) to the child process."
         case .failedToTerminate:
@@ -123,6 +135,7 @@ extension SubprocessError: CustomStringConvertible, CustomDebugStringConvertible
         }
     }
 
+    /// A debug-oriented textual representation of this subprocess error.
     public var debugDescription: String { self.description }
 }
 
@@ -132,13 +145,16 @@ extension SubprocessError {
     /// - On Windows, `UnderlyingError` wraps Windows Error code
     public struct UnderlyingError: Swift.Error, RawRepresentable, Hashable, Sendable {
         #if os(Windows)
+        /// The type for the raw value of the underlying error.
         public typealias RawValue = DWORD
         #else
+        /// The type for the raw value of the underlying error.
         public typealias RawValue = Int32
         #endif
 
+        /// The platform specific value for this underlying error.
         public let rawValue: RawValue
-
+        /// Initialize a `UnderlyingError` with given error value
         public init(rawValue: RawValue) {
             self.rawValue = rawValue
         }

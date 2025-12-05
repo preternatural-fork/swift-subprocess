@@ -40,7 +40,7 @@ private func enableLintingTest() -> Bool {
 struct SubprocessLintingTest {
     @Test(
         .enabled(
-            if: false/* enableLintingTest() */,
+            if: false /* enableLintingTest() */,
             "Skipped until we decide on the rules"
         )
     )
@@ -54,8 +54,8 @@ struct SubprocessLintingTest {
         else {
             return
         }
-        let sourcePath = String(
-            maybePath.prefix(upTo: maybePath.range(of: "/.build")!.lowerBound)
+        let sourcePath = try String(
+            maybePath.prefix(upTo: #require(maybePath.range(of: "/.build")).lowerBound)
         )
         print("Linting \(sourcePath)")
         #if os(macOS)
@@ -72,7 +72,7 @@ struct SubprocessLintingTest {
         let lintResult = try await Subprocess.run(
             configuration,
             output: .discarded,
-            error: .string
+            error: .string(limit: .max)
         )
         #expect(
             lintResult.terminationStatus.isSuccess,

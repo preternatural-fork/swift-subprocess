@@ -31,13 +31,14 @@ import Foundation
 import FoundationEssentials
 #endif
 
-#endif  // SubprocessFoundation
+#endif // SubprocessFoundation
 
 // MARK: - PlatformOptions
 
 /// The collection of platform-specific settings
 /// to configure the subprocess when running
 public struct PlatformOptions: Sendable {
+    /// Constants that indicate the nature and importance of work to the system.
     public var qualityOfService: QualityOfService = .default
     /// Set user ID for the subprocess
     public var userID: uid_t? = nil
@@ -82,11 +83,13 @@ public struct PlatformOptions: Sendable {
             ) throws -> Void
         )? = nil
 
+    /// Create platform options with the default values.
     public init() {}
 }
 
 extension PlatformOptions {
     #if SubprocessFoundation
+    /// Constants that indicate the nature and importance of work to the system.
     public typealias QualityOfService = Foundation.QualityOfService
     #else
     /// Constants that indicate the nature and importance of work to the system.
@@ -142,10 +145,12 @@ extension PlatformOptions: CustomStringConvertible, CustomDebugStringConvertible
             """
     }
 
+    /// A textual representation of the platform options.
     public var description: String {
         return self.description(withIndent: 0)
     }
 
+    /// A debug oriented textual representation of the platform options.
     public var debugDescription: String {
         return self.description(withIndent: 0)
     }
@@ -153,11 +158,24 @@ extension PlatformOptions: CustomStringConvertible, CustomDebugStringConvertible
 
 // MARK: - Spawn
 extension Configuration {
+    // @unchecked Sendable because we need to capture UnsafePointers
+    // to send to another thread. While UnsafePointers are not
+    // Sendable, we are not mutating them -- we only need these type
+    // for C interface.
+    internal struct SpawnContext: @unchecked Sendable {
+        let fileActions: posix_spawn_file_actions_t?
+        let spawnAttributes: posix_spawnattr_t?
+        let argv: [UnsafeMutablePointer<CChar>?]
+        let env: [UnsafeMutablePointer<CChar>?]
+        let uidPtr: UnsafeMutablePointer<uid_t>?
+        let gidPtr: UnsafeMutablePointer<gid_t>?
+    }
+
     internal func spawn(
         withInput inputPipe: consuming CreatedPipe,
         outputPipe: consuming CreatedPipe,
         errorPipe: consuming CreatedPipe
-    ) throws -> SpawnResult {
+    ) async throws -> SpawnResult {
         // Instead of checking if every possible executable path
         // is valid, spawn each directly and catch ENOENT
         let possiblePaths = self.executable.possibleExecutablePaths(
@@ -167,22 +185,20 @@ extension Configuration {
         var outputPipeBox: CreatedPipe? = consume outputPipe
         var errorPipeBox: CreatedPipe? = consume errorPipe
 
-        return try self.preSpawn { args throws -> SpawnResult in
+        return try await self.preSpawn { args throws -> SpawnResult in
             let (env, uidPtr, gidPtr, supplementaryGroups) = args
             var _inputPipe = inputPipeBox.take()!
             var _outputPipe = outputPipeBox.take()!
             var _errorPipe = errorPipeBox.take()!
 
-            let inputReadFileDescriptor: TrackedFileDescriptor? = _inputPipe.readFileDescriptor()
-            let inputWriteFileDescriptor: TrackedFileDescriptor? = _inputPipe.writeFileDescriptor()
-            let outputReadFileDescriptor: TrackedFileDescriptor? = _outputPipe.readFileDescriptor()
-            let outputWriteFileDescriptor: TrackedFileDescriptor? = _outputPipe.writeFileDescriptor()
-            let errorReadFileDescriptor: TrackedFileDescriptor? = _errorPipe.readFileDescriptor()
-            let errorWriteFileDescriptor: TrackedFileDescriptor? = _errorPipe.writeFileDescriptor()
+            let inputReadFileDescriptor: IODescriptor? = _inputPipe.readFileDescriptor()
+            let inputWriteFileDescriptor: IODescriptor? = _inputPipe.writeFileDescriptor()
+            let outputReadFileDescriptor: IODescriptor? = _outputPipe.readFileDescriptor()
+            let outputWriteFileDescriptor: IODescriptor? = _outputPipe.writeFileDescriptor()
+            let errorReadFileDescriptor: IODescriptor? = _errorPipe.readFileDescriptor()
+            let errorWriteFileDescriptor: IODescriptor? = _errorPipe.writeFileDescriptor()
 
             for possibleExecutablePath in possiblePaths {
-                var pid: pid_t = 0
-
                 // Setup Arguments
                 let argv: [UnsafeMutablePointer<CChar>?] = self.arguments.createArgs(
                     withExecutablePath: possibleExecutablePath
@@ -377,8 +393,8 @@ extension Configuration {
                         )
                     } else {
                         error = SubprocessError(
-                            code: .init(.spawnFailed),
-                            underlyingError: .init(rawValue: spawnAttributeError)
+                            code: .init(.failedToChangeWorkingDirectory(self.workingDirectory?.string ?? "unknown")),
+                            underlyingError: .init(rawValue: chdirError)
                         )
                     }
                     throw error
@@ -389,26 +405,40 @@ extension Configuration {
                 }
 
                 // Spawn
-                let spawnError: CInt = possibleExecutablePath.withCString { exePath in
-                    return supplementaryGroups.withOptionalUnsafeBufferPointer { sgroups in
-                        return _subprocess_spawn(
-                            &pid,
-                            exePath,
-                            &fileActions,
-                            &spawnAttributes,
-                            argv,
-                            env,
-                            uidPtr,
-                            gidPtr,
-                            Int32(supplementaryGroups?.count ?? 0),
-                            sgroups?.baseAddress,
-                            self.platformOptions.createSession ? 1 : 0
-                        )
+                let spawnContext = SpawnContext(
+                    fileActions: fileActions,
+                    spawnAttributes: spawnAttributes,
+                    argv: argv,
+                    env: env,
+                    uidPtr: uidPtr,
+                    gidPtr: gidPtr
+                )
+                let (spawnError, pid) = try await runOnBackgroundThread {
+                    return possibleExecutablePath.withCString { exePath in
+                        return supplementaryGroups.withOptionalUnsafeBufferPointer { sgroups in
+                            var pid: pid_t = 0
+                            var _fileActions = spawnContext.fileActions
+                            var _spawnAttributes = spawnContext.spawnAttributes
+                            let rc = _subprocess_spawn(
+                                &pid,
+                                exePath,
+                                &_fileActions,
+                                &_spawnAttributes,
+                                spawnContext.argv,
+                                spawnContext.env,
+                                spawnContext.uidPtr,
+                                spawnContext.gidPtr,
+                                Int32(supplementaryGroups?.count ?? 0),
+                                sgroups?.baseAddress,
+                                self.platformOptions.createSession ? 1 : 0
+                            )
+                            return (rc, pid)
+                        }
                     }
                 }
                 // Spawn error
                 if spawnError != 0 {
-                    if spawnError == ENOENT {
+                    if spawnError == ENOENT || spawnError == EACCES {
                         // Move on to another possible path
                         continue
                     }
@@ -442,9 +472,9 @@ extension Configuration {
                 )
                 return SpawnResult(
                     execution: execution,
-                    inputWriteEnd: inputWriteFileDescriptor?.createPlatformDiskIO(),
-                    outputReadEnd: outputReadFileDescriptor?.createPlatformDiskIO(),
-                    errorReadEnd: errorReadFileDescriptor?.createPlatformDiskIO()
+                    inputWriteEnd: inputWriteFileDescriptor?.createIOChannel(),
+                    outputReadEnd: outputReadFileDescriptor?.createIOChannel(),
+                    errorReadEnd: errorReadFileDescriptor?.createIOChannel()
                 )
             }
 
@@ -477,51 +507,26 @@ extension Configuration {
     }
 }
 
-// Special keys used in Error's user dictionary
-extension String {
-    static let debugDescriptionErrorKey = "NSDebugDescription"
-}
+// MARK: - ProcessIdentifier
 
-// MARK: - Process Monitoring
-@Sendable
-internal func monitorProcessTermination(
-    forProcessWithIdentifier pid: ProcessIdentifier
-) async throws -> TerminationStatus {
-    return try await withCheckedThrowingContinuation { continuation in
-        let source = DispatchSource.makeProcessSource(
-            identifier: pid.value,
-            eventMask: [.exit],
-            queue: .global()
-        )
-        source.setEventHandler {
-            source.cancel()
-            var siginfo = siginfo_t()
-            let rc = waitid(P_PID, id_t(pid.value), &siginfo, WEXITED)
-            guard rc == 0 else {
-                continuation.resume(
-                    throwing: SubprocessError(
-                        code: .init(.failedToMonitorProcess),
-                        underlyingError: .init(rawValue: errno)
-                    )
-                )
-                return
-            }
-            switch siginfo.si_code {
-            case .init(CLD_EXITED):
-                continuation.resume(returning: .exited(siginfo.si_status))
-                return
-            case .init(CLD_KILLED), .init(CLD_DUMPED):
-                continuation.resume(returning: .unhandledException(siginfo.si_status))
-            case .init(CLD_TRAPPED), .init(CLD_STOPPED), .init(CLD_CONTINUED), .init(CLD_NOOP):
-                // Ignore these signals because they are not related to
-                // process exiting
-                break
-            default:
-                fatalError("Unexpected exit status: \(siginfo.si_code)")
-            }
-        }
-        source.resume()
+/// A platform-independent identifier for a Subprocess.
+public struct ProcessIdentifier: Sendable, Hashable {
+    /// The platform specific process identifier value
+    public let value: pid_t
+
+    /// Initialize a process identifier with the value you provide.
+    public init(value: pid_t) {
+        self.value = value
     }
+
+    internal func close() { /* No-op on Darwin */  }
 }
 
-#endif  // canImport(Darwin)
+extension ProcessIdentifier: CustomStringConvertible, CustomDebugStringConvertible {
+    /// A textual representation of the process identifier.
+    public var description: String { "\(self.value)" }
+    /// A debug-oriented textual representation of the process identifier.
+    public var debugDescription: String { "\(self.value)" }
+}
+
+#endif // canImport(Darwin)

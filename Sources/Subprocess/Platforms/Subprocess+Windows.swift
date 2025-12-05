@@ -11,7 +11,7 @@
 
 #if canImport(WinSDK)
 
-import WinSDK
+@preconcurrency import WinSDK
 internal import Dispatch
 #if canImport(System)
 @preconcurrency import System
@@ -19,23 +19,34 @@ internal import Dispatch
 @preconcurrency import SystemPackage
 #endif
 
-// Windows specific implementation
+import _SubprocessCShims
+
+// Windows-specific implementation
 extension Configuration {
+    // @unchecked Sendable because we need to capture UnsafePointers
+    // to send to another thread. While UnsafePointers are not
+    // Sendable, we are not mutating them -- we only need these type
+    // for C interface.
+    internal struct SpawnContext: @unchecked Sendable {
+        let startupInfo: UnsafeMutablePointer<STARTUPINFOEXW>
+        let createProcessFlags: DWORD
+    }
+
     internal func spawn(
         withInput inputPipe: consuming CreatedPipe,
         outputPipe: consuming CreatedPipe,
         errorPipe: consuming CreatedPipe
-    ) throws -> SpawnResult {
+    ) async throws -> SpawnResult {
         // Spawn differently depending on whether
         // we need to spawn as a user
         guard let userCredentials = self.platformOptions.userCredentials else {
-            return try self.spawnDirect(
+            return try await self.spawnDirect(
                 withInput: inputPipe,
                 outputPipe: outputPipe,
                 errorPipe: errorPipe
             )
         }
-        return try self.spawnAsUser(
+        return try await self.spawnAsUser(
             withInput: inputPipe,
             outputPipe: outputPipe,
             errorPipe: errorPipe,
@@ -47,128 +58,188 @@ extension Configuration {
         withInput inputPipe: consuming CreatedPipe,
         outputPipe: consuming CreatedPipe,
         errorPipe: consuming CreatedPipe
-    ) throws -> SpawnResult {
-        let (
-            applicationName,
-            commandAndArgs,
-            environment,
-            intendedWorkingDir
-        ) = try self.preSpawn()
+    ) async throws -> SpawnResult {
+        var inputReadFileDescriptor: IODescriptor? = inputPipe.readFileDescriptor()
+        var inputWriteFileDescriptor: IODescriptor? = inputPipe.writeFileDescriptor()
+        var outputReadFileDescriptor: IODescriptor? = outputPipe.readFileDescriptor()
+        var outputWriteFileDescriptor: IODescriptor? = outputPipe.writeFileDescriptor()
+        var errorReadFileDescriptor: IODescriptor? = errorPipe.readFileDescriptor()
+        var errorWriteFileDescriptor: IODescriptor? = errorPipe.writeFileDescriptor()
 
-        var inputReadFileDescriptor: TrackedFileDescriptor? = inputPipe.readFileDescriptor()
-        var inputWriteFileDescriptor: TrackedFileDescriptor? = inputPipe.writeFileDescriptor()
-        var outputReadFileDescriptor: TrackedFileDescriptor? = outputPipe.readFileDescriptor()
-        var outputWriteFileDescriptor: TrackedFileDescriptor? = outputPipe.writeFileDescriptor()
-        var errorReadFileDescriptor: TrackedFileDescriptor? = errorPipe.readFileDescriptor()
-        var errorWriteFileDescriptor: TrackedFileDescriptor? = errorPipe.writeFileDescriptor()
+        // CreateProcessW supports using `lpApplicationName` as well as `lpCommandLine` to
+        // specify executable path. However, only `lpCommandLine` supports PATH looking up,
+        // whereas `lpApplicationName` does not. In general we should rely on `lpCommandLine`'s
+        // automatic PATH lookup so we only need to call `CreateProcessW` once. However, if
+        // user wants to override executable path in arguments, we have to use `lpApplicationName`
+        // to specify the executable path. In this case, manually loop over all possible paths.
+        let possibleExecutablePaths: _OrderedSet<String>
+        if _fastPath(self.arguments.executablePathOverride == nil) {
+            // Fast path: we can rely on `CreateProcessW`'s built in Path searching
+            switch self.executable.storage {
+            case .executable(let executable):
+                possibleExecutablePaths = _OrderedSet([executable])
+            case .path(let path):
+                possibleExecutablePaths = _OrderedSet([path.string])
+            }
+        } else {
+            // Slow path: user requested arg0 override, therefore we must manually
+            // traverse through all possible executable paths
+            possibleExecutablePaths = self.executable.possibleExecutablePaths(
+                withPathValue: self.environment.pathValue()
+            )
+        }
 
-        var startupInfo = try self.generateStartupInfo(
-            withInputRead: inputReadFileDescriptor,
+        for executablePath in possibleExecutablePaths {
+            let applicationName: String?
+            let commandAndArgs: String
+            let environment: String
+            let intendedWorkingDir: String?
+            do {
+                (
+                    applicationName,
+                    commandAndArgs,
+                    environment,
+                    intendedWorkingDir
+                ) = try self.preSpawn(withPossibleExecutablePath: executablePath)
+            } catch {
+                try self.safelyCloseMultiple(
+                    inputRead: inputReadFileDescriptor,
+                    inputWrite: inputWriteFileDescriptor,
+                    outputRead: outputReadFileDescriptor,
+                    outputWrite: outputWriteFileDescriptor,
+                    errorRead: errorReadFileDescriptor,
+                    errorWrite: errorWriteFileDescriptor
+                )
+                throw error
+            }
+
+            var createProcessFlags = self.generateCreateProcessFlag()
+
+            let (created, processInfo, windowsError) = try await self.withStartupInfoEx(
+                inputRead: inputReadFileDescriptor,
+                inputWrite: inputWriteFileDescriptor,
+                outputRead: outputReadFileDescriptor,
+                outputWrite: outputWriteFileDescriptor,
+                errorRead: errorReadFileDescriptor,
+                errorWrite: errorWriteFileDescriptor
+            ) { startupInfo in
+                // Give calling process a chance to modify flag and startup info
+                if let configurator = self.platformOptions.preSpawnProcessConfigurator {
+                    try configurator(&createProcessFlags, &startupInfo.pointer(to: \.StartupInfo)!.pointee)
+                }
+
+                // Spawn!
+                let spawnContext = SpawnContext(
+                    startupInfo: startupInfo,
+                    createProcessFlags: createProcessFlags
+                )
+                return try await runOnBackgroundThread {
+                    return try applicationName.withOptionalNTPathRepresentation { applicationNameW in
+                        try commandAndArgs.withCString(
+                            encodedAs: UTF16.self
+                        ) { commandAndArgsW in
+                            try environment.withCString(
+                                encodedAs: UTF16.self
+                            ) { environmentW in
+                                try intendedWorkingDir.withOptionalNTPathRepresentation { intendedWorkingDirW in
+                                    var processInfo = PROCESS_INFORMATION()
+                                    let result = CreateProcessW(
+                                        applicationNameW,
+                                        UnsafeMutablePointer<WCHAR>(mutating: commandAndArgsW),
+                                        nil, // lpProcessAttributes
+                                        nil, // lpThreadAttributes
+                                        true, // bInheritHandles
+                                        spawnContext.createProcessFlags,
+                                        UnsafeMutableRawPointer(mutating: environmentW),
+                                        intendedWorkingDirW,
+                                        spawnContext.startupInfo.pointer(to: \.StartupInfo)!,
+                                        &processInfo
+                                    )
+                                    return (result, processInfo, GetLastError())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            guard created else {
+                if windowsError == ERROR_FILE_NOT_FOUND || windowsError == ERROR_PATH_NOT_FOUND {
+                    // This execution path is not it. Try the next one
+                    continue
+                }
+
+                try self.safelyCloseMultiple(
+                    inputRead: inputReadFileDescriptor,
+                    inputWrite: inputWriteFileDescriptor,
+                    outputRead: outputReadFileDescriptor,
+                    outputWrite: outputWriteFileDescriptor,
+                    errorRead: errorReadFileDescriptor,
+                    errorWrite: errorWriteFileDescriptor
+                )
+
+                // Match Darwin and Linux behavior and throw
+                // .failedToChangeWorkingDirectory instead of .spawnFailed
+                if windowsError == ERROR_DIRECTORY {
+                    throw SubprocessError(
+                        code: .init(.failedToChangeWorkingDirectory(self.workingDirectory?.string ?? "")),
+                        underlyingError: .init(rawValue: windowsError)
+                    )
+                }
+
+                throw SubprocessError(
+                    code: .init(.spawnFailed),
+                    underlyingError: .init(rawValue: windowsError)
+                )
+            }
+
+            let pid = ProcessIdentifier(
+                value: processInfo.dwProcessId,
+                processDescriptor: processInfo.hProcess,
+                threadHandle: processInfo.hThread
+            )
+            let execution = Execution(
+                processIdentifier: pid
+            )
+
+            do {
+                // After spawn finishes, close all child side fds
+                try self.safelyCloseMultiple(
+                    inputRead: inputReadFileDescriptor,
+                    inputWrite: nil,
+                    outputRead: nil,
+                    outputWrite: outputWriteFileDescriptor,
+                    errorRead: nil,
+                    errorWrite: errorWriteFileDescriptor
+                )
+            } catch {
+                // If spawn() throws, monitorProcessTermination
+                // won't have an opportunity to call release, so do it here to avoid leaking the handles.
+                pid.close()
+                throw error
+            }
+
+            return SpawnResult(
+                execution: execution,
+                inputWriteEnd: inputWriteFileDescriptor?.createIOChannel(),
+                outputReadEnd: outputReadFileDescriptor?.createIOChannel(),
+                errorReadEnd: errorReadFileDescriptor?.createIOChannel()
+            )
+        }
+
+        try self.safelyCloseMultiple(
+            inputRead: inputReadFileDescriptor,
             inputWrite: inputWriteFileDescriptor,
             outputRead: outputReadFileDescriptor,
             outputWrite: outputWriteFileDescriptor,
             errorRead: errorReadFileDescriptor,
             errorWrite: errorWriteFileDescriptor
         )
-        var processInfo: PROCESS_INFORMATION = PROCESS_INFORMATION()
-        var createProcessFlags = self.generateCreateProcessFlag()
-        // Give calling process a chance to modify flag and startup info
-        if let configurator = self.platformOptions.preSpawnProcessConfigurator {
-            try configurator(&createProcessFlags, &startupInfo)
-        }
-        // Spawn!
-        try applicationName.withOptionalNTPathRepresentation { applicationNameW in
-            try commandAndArgs.withCString(
-                encodedAs: UTF16.self
-            ) { commandAndArgsW in
-                try environment.withCString(
-                    encodedAs: UTF16.self
-                ) { environmentW in
-                    try intendedWorkingDir.withOptionalNTPathRepresentation { intendedWorkingDirW in
-                        let created = CreateProcessW(
-                            applicationNameW,
-                            UnsafeMutablePointer<WCHAR>(mutating: commandAndArgsW),
-                            nil,  // lpProcessAttributes
-                            nil,  // lpThreadAttributes
-                            true,  // bInheritHandles
-                            createProcessFlags,
-                            UnsafeMutableRawPointer(mutating: environmentW),
-                            intendedWorkingDirW,
-                            &startupInfo,
-                            &processInfo
-                        )
-                        guard created else {
-                            let windowsError = GetLastError()
-                            try self.safelyCloseMultiple(
-                                inputRead: inputReadFileDescriptor.take(),
-                                inputWrite: inputWriteFileDescriptor.take(),
-                                outputRead: outputReadFileDescriptor.take(),
-                                outputWrite: outputWriteFileDescriptor.take(),
-                                errorRead: errorReadFileDescriptor.take(),
-                                errorWrite: errorWriteFileDescriptor.take()
-                            )
-                            throw SubprocessError(
-                                code: .init(.spawnFailed),
-                                underlyingError: .init(rawValue: windowsError)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        // We don't need the handle objects, so close it right away
-        guard CloseHandle(processInfo.hThread) else {
-            let windowsError = GetLastError()
-            try self.safelyCloseMultiple(
-                inputRead: inputReadFileDescriptor,
-                inputWrite: inputWriteFileDescriptor,
-                outputRead: outputReadFileDescriptor,
-                outputWrite: outputWriteFileDescriptor,
-                errorRead: errorReadFileDescriptor,
-                errorWrite: errorWriteFileDescriptor
-            )
-            throw SubprocessError(
-                code: .init(.spawnFailed),
-                underlyingError: .init(rawValue: windowsError)
-            )
-        }
-        guard CloseHandle(processInfo.hProcess) else {
-            let windowsError = GetLastError()
-            try self.safelyCloseMultiple(
-                inputRead: inputReadFileDescriptor,
-                inputWrite: inputWriteFileDescriptor,
-                outputRead: outputReadFileDescriptor,
-                outputWrite: outputWriteFileDescriptor,
-                errorRead: errorReadFileDescriptor,
-                errorWrite: errorWriteFileDescriptor
-            )
-            throw SubprocessError(
-                code: .init(.spawnFailed),
-                underlyingError: .init(rawValue: windowsError)
-            )
-        }
 
-        try self.safelyCloseMultiple(
-            inputRead: inputReadFileDescriptor,
-            inputWrite: nil,
-            outputRead: nil,
-            outputWrite: outputWriteFileDescriptor,
-            errorRead: nil,
-            errorWrite: errorWriteFileDescriptor
-        )
-
-        let pid = ProcessIdentifier(
-            value: processInfo.dwProcessId
-        )
-        let execution = Execution(
-            processIdentifier: pid,
-            consoleBehavior: self.platformOptions.consoleBehavior
-        )
-        return SpawnResult(
-            execution: execution,
-            inputWriteEnd: inputWriteFileDescriptor?.createPlatformDiskIO(),
-            outputReadEnd: outputReadFileDescriptor?.createPlatformDiskIO(),
-            errorReadEnd: errorReadFileDescriptor?.createPlatformDiskIO()
+        // If we reached this point, all possible executable paths have failed
+        throw SubprocessError(
+            code: .init(.executableNotFound(self.executable.description)),
+            underlyingError: .init(rawValue: DWORD(ERROR_FILE_NOT_FOUND))
         )
     }
 
@@ -177,80 +248,125 @@ extension Configuration {
         outputPipe: consuming CreatedPipe,
         errorPipe: consuming CreatedPipe,
         userCredentials: PlatformOptions.UserCredentials
-    ) throws -> SpawnResult {
-        let (
-            applicationName,
-            commandAndArgs,
-            environment,
-            intendedWorkingDir
-        ) = try self.preSpawn()
+    ) async throws -> SpawnResult {
+        var inputPipeBox: CreatedPipe? = consume inputPipe
+        var outputPipeBox: CreatedPipe? = consume outputPipe
+        var errorPipeBox: CreatedPipe? = consume errorPipe
 
-        var inputReadFileDescriptor: TrackedFileDescriptor? = inputPipe.readFileDescriptor()
-        var inputWriteFileDescriptor: TrackedFileDescriptor? = inputPipe.writeFileDescriptor()
-        var outputReadFileDescriptor: TrackedFileDescriptor? = outputPipe.readFileDescriptor()
-        var outputWriteFileDescriptor: TrackedFileDescriptor? = outputPipe.writeFileDescriptor()
-        var errorReadFileDescriptor: TrackedFileDescriptor? = errorPipe.readFileDescriptor()
-        var errorWriteFileDescriptor: TrackedFileDescriptor? = errorPipe.writeFileDescriptor()
+        var _inputPipe = inputPipeBox.take()!
+        var _outputPipe = outputPipeBox.take()!
+        var _errorPipe = errorPipeBox.take()!
 
-        var startupInfo = try self.generateStartupInfo(
-            withInputRead: inputReadFileDescriptor,
-            inputWrite: inputWriteFileDescriptor,
-            outputRead: outputReadFileDescriptor,
-            outputWrite: outputWriteFileDescriptor,
-            errorRead: errorReadFileDescriptor,
-            errorWrite: errorWriteFileDescriptor
-        )
-        var processInfo: PROCESS_INFORMATION = PROCESS_INFORMATION()
-        var createProcessFlags = self.generateCreateProcessFlag()
-        // Give calling process a chance to modify flag and startup info
-        if let configurator = self.platformOptions.preSpawnProcessConfigurator {
-            try configurator(&createProcessFlags, &startupInfo)
+        let inputReadFileDescriptor: IODescriptor? = _inputPipe.readFileDescriptor()
+        let inputWriteFileDescriptor: IODescriptor? = _inputPipe.writeFileDescriptor()
+        let outputReadFileDescriptor: IODescriptor? = _outputPipe.readFileDescriptor()
+        let outputWriteFileDescriptor: IODescriptor? = _outputPipe.writeFileDescriptor()
+        let errorReadFileDescriptor: IODescriptor? = _errorPipe.readFileDescriptor()
+        let errorWriteFileDescriptor: IODescriptor? = _errorPipe.writeFileDescriptor()
+
+        // CreateProcessW supports using `lpApplicationName` as well as `lpCommandLine` to
+        // specify executable path. However, only `lpCommandLine` supports PATH looking up,
+        // whereas `lpApplicationName` does not. In general we should rely on `lpCommandLine`'s
+        // automatic PATH lookup so we only need to call `CreateProcessW` once. However, if
+        // user wants to override executable path in arguments, we have to use `lpApplicationName`
+        // to specify the executable path. In this case, manually loop over all possible paths.
+        let possibleExecutablePaths: _OrderedSet<String>
+        if _fastPath(self.arguments.executablePathOverride == nil) {
+            // Fast path: we can rely on `CreateProcessW`'s built in Path searching
+            switch self.executable.storage {
+            case .executable(let executable):
+                possibleExecutablePaths = _OrderedSet([executable])
+            case .path(let path):
+                possibleExecutablePaths = _OrderedSet([path.string])
+            }
+        } else {
+            // Slow path: user requested arg0 override, therefore we must manually
+            // traverse through all possible executable paths
+            possibleExecutablePaths = self.executable.possibleExecutablePaths(
+                withPathValue: self.environment.pathValue()
+            )
         }
-        // Spawn (featuring pyramid!)
-        try userCredentials.username.withCString(
-            encodedAs: UTF16.self
-        ) { usernameW in
-            try userCredentials.password.withCString(
-                encodedAs: UTF16.self
-            ) { passwordW in
-                try userCredentials.domain.withOptionalCString(
-                    encodedAs: UTF16.self
-                ) { domainW in
-                    try applicationName.withOptionalNTPathRepresentation { applicationNameW in
-                        try commandAndArgs.withCString(
+        for executablePath in possibleExecutablePaths {
+            let (
+                applicationName,
+                commandAndArgs,
+                environment,
+                intendedWorkingDir
+            ): (String?, String, String, String?)
+            do {
+                (
+                    applicationName,
+                    commandAndArgs,
+                    environment,
+                    intendedWorkingDir
+                ) = try self.preSpawn(withPossibleExecutablePath: executablePath)
+            } catch {
+                try self.safelyCloseMultiple(
+                    inputRead: inputReadFileDescriptor,
+                    inputWrite: inputWriteFileDescriptor,
+                    outputRead: outputReadFileDescriptor,
+                    outputWrite: outputWriteFileDescriptor,
+                    errorRead: errorReadFileDescriptor,
+                    errorWrite: errorWriteFileDescriptor
+                )
+                throw error
+            }
+
+            var createProcessFlags = self.generateCreateProcessFlag()
+
+            let (created, processInfo, windowsError) = try await self.withStartupInfoEx(
+                inputRead: inputReadFileDescriptor,
+                inputWrite: inputWriteFileDescriptor,
+                outputRead: outputReadFileDescriptor,
+                outputWrite: outputWriteFileDescriptor,
+                errorRead: errorReadFileDescriptor,
+                errorWrite: errorWriteFileDescriptor
+            ) { startupInfo in
+                // Give calling process a chance to modify flag and startup info
+                if let configurator = self.platformOptions.preSpawnProcessConfigurator {
+                    try configurator(&createProcessFlags, &startupInfo.pointer(to: \.StartupInfo)!.pointee)
+                }
+
+                let spawnContext = SpawnContext(
+                    startupInfo: startupInfo,
+                    createProcessFlags: createProcessFlags
+                )
+                // Spawn (featuring pyramid!)
+                return try await runOnBackgroundThread {
+                    return try userCredentials.username.withCString(
+                        encodedAs: UTF16.self
+                    ) { usernameW in
+                        try userCredentials.password.withCString(
                             encodedAs: UTF16.self
-                        ) { commandAndArgsW in
-                            try environment.withCString(
+                        ) { passwordW in
+                            try userCredentials.domain.withOptionalCString(
                                 encodedAs: UTF16.self
-                            ) { environmentW in
-                                try intendedWorkingDir.withOptionalNTPathRepresentation { intendedWorkingDirW in
-                                    let created = CreateProcessWithLogonW(
-                                        usernameW,
-                                        domainW,
-                                        passwordW,
-                                        DWORD(LOGON_WITH_PROFILE),
-                                        applicationNameW,
-                                        UnsafeMutablePointer<WCHAR>(mutating: commandAndArgsW),
-                                        createProcessFlags,
-                                        UnsafeMutableRawPointer(mutating: environmentW),
-                                        intendedWorkingDirW,
-                                        &startupInfo,
-                                        &processInfo
-                                    )
-                                    guard created else {
-                                        let windowsError = GetLastError()
-                                        try self.safelyCloseMultiple(
-                                            inputRead: inputReadFileDescriptor.take(),
-                                            inputWrite: inputWriteFileDescriptor.take(),
-                                            outputRead: outputReadFileDescriptor.take(),
-                                            outputWrite: outputWriteFileDescriptor.take(),
-                                            errorRead: errorReadFileDescriptor.take(),
-                                            errorWrite: errorWriteFileDescriptor.take()
-                                        )
-                                        throw SubprocessError(
-                                            code: .init(.spawnFailed),
-                                            underlyingError: .init(rawValue: windowsError)
-                                        )
+                            ) { domainW in
+                                try applicationName.withOptionalNTPathRepresentation { applicationNameW in
+                                    try commandAndArgs.withCString(
+                                        encodedAs: UTF16.self
+                                    ) { commandAndArgsW in
+                                        try environment.withCString(
+                                            encodedAs: UTF16.self
+                                        ) { environmentW in
+                                            try intendedWorkingDir.withOptionalNTPathRepresentation { intendedWorkingDirW in
+                                                var processInfo = PROCESS_INFORMATION()
+                                                let created = CreateProcessWithLogonW(
+                                                    usernameW,
+                                                    domainW,
+                                                    passwordW,
+                                                    DWORD(LOGON_WITH_PROFILE),
+                                                    applicationNameW,
+                                                    UnsafeMutablePointer<WCHAR>(mutating: commandAndArgsW),
+                                                    spawnContext.createProcessFlags,
+                                                    UnsafeMutableRawPointer(mutating: environmentW),
+                                                    intendedWorkingDirW,
+                                                    spawnContext.startupInfo.pointer(to: \.StartupInfo)!,
+                                                    &processInfo
+                                                )
+                                                return (created, processInfo, GetLastError())
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -258,61 +374,83 @@ extension Configuration {
                     }
                 }
             }
-        }
-        // We don't need the handle objects, so close it right away
-        guard CloseHandle(processInfo.hThread) else {
-            let windowsError = GetLastError()
-            try self.safelyCloseMultiple(
-                inputRead: inputReadFileDescriptor,
-                inputWrite: inputWriteFileDescriptor,
-                outputRead: outputReadFileDescriptor,
-                outputWrite: outputWriteFileDescriptor,
-                errorRead: errorReadFileDescriptor,
-                errorWrite: errorWriteFileDescriptor
+
+            guard created else {
+                if windowsError == ERROR_FILE_NOT_FOUND || windowsError == ERROR_PATH_NOT_FOUND {
+                    // This executable path is not it. Try the next one
+                    continue
+                }
+
+                try self.safelyCloseMultiple(
+                    inputRead: inputReadFileDescriptor,
+                    inputWrite: inputWriteFileDescriptor,
+                    outputRead: outputReadFileDescriptor,
+                    outputWrite: outputWriteFileDescriptor,
+                    errorRead: errorReadFileDescriptor,
+                    errorWrite: errorWriteFileDescriptor
+                )
+                // Match Darwin and Linux behavior and throw
+                // .failedToChangeWorkingDirectory instead of .spawnFailed
+                if windowsError == ERROR_DIRECTORY {
+                    throw SubprocessError(
+                        code: .init(.failedToChangeWorkingDirectory(self.workingDirectory?.string ?? "")),
+                        underlyingError: .init(rawValue: windowsError)
+                    )
+                }
+
+                throw SubprocessError(
+                    code: .init(.spawnFailed),
+                    underlyingError: .init(rawValue: windowsError)
+                )
+            }
+
+            let pid = ProcessIdentifier(
+                value: processInfo.dwProcessId,
+                processDescriptor: processInfo.hProcess,
+                threadHandle: processInfo.hThread
             )
-            throw SubprocessError(
-                code: .init(.spawnFailed),
-                underlyingError: .init(rawValue: windowsError)
+            let execution = Execution(
+                processIdentifier: pid
             )
-        }
-        guard CloseHandle(processInfo.hProcess) else {
-            let windowsError = GetLastError()
-            try self.safelyCloseMultiple(
-                inputRead: inputReadFileDescriptor,
-                inputWrite: inputWriteFileDescriptor,
-                outputRead: outputReadFileDescriptor,
-                outputWrite: outputWriteFileDescriptor,
-                errorRead: errorReadFileDescriptor,
-                errorWrite: errorWriteFileDescriptor
-            )
-            throw SubprocessError(
-                code: .init(.spawnFailed),
-                underlyingError: .init(rawValue: windowsError)
+
+            do {
+                // After spawn finishes, close all child side fds
+                try self.safelyCloseMultiple(
+                    inputRead: inputReadFileDescriptor,
+                    inputWrite: nil,
+                    outputRead: nil,
+                    outputWrite: outputWriteFileDescriptor,
+                    errorRead: nil,
+                    errorWrite: errorWriteFileDescriptor
+                )
+            } catch {
+                // If spawn() throws, monitorProcessTermination
+                // won't have an opportunity to call release, so do it here to avoid leaking the handles.
+                pid.close()
+                throw error
+            }
+
+            return SpawnResult(
+                execution: execution,
+                inputWriteEnd: inputWriteFileDescriptor?.createIOChannel(),
+                outputReadEnd: outputReadFileDescriptor?.createIOChannel(),
+                errorReadEnd: errorReadFileDescriptor?.createIOChannel()
             )
         }
 
-        // After spawn finishes, close all child side fds
         try self.safelyCloseMultiple(
             inputRead: inputReadFileDescriptor,
-            inputWrite: nil,
-            outputRead: nil,
+            inputWrite: inputWriteFileDescriptor,
+            outputRead: outputReadFileDescriptor,
             outputWrite: outputWriteFileDescriptor,
-            errorRead: nil,
+            errorRead: errorReadFileDescriptor,
             errorWrite: errorWriteFileDescriptor
         )
 
-        let pid = ProcessIdentifier(
-            value: processInfo.dwProcessId
-        )
-        let execution = Execution(
-            processIdentifier: pid,
-            consoleBehavior: self.platformOptions.consoleBehavior
-        )
-        return SpawnResult(
-            execution: execution,
-            inputWriteEnd: inputWriteFileDescriptor?.createPlatformDiskIO(),
-            outputReadEnd: outputReadFileDescriptor?.createPlatformDiskIO(),
-            errorReadEnd: errorReadFileDescriptor?.createPlatformDiskIO()
+        // If we reached this point, all possible executable paths have failed
+        throw SubprocessError(
+            code: .init(.executableNotFound(self.executable.description)),
+            underlyingError: .init(rawValue: DWORD(ERROR_FILE_NOT_FOUND))
         )
     }
 }
@@ -325,13 +463,14 @@ public struct PlatformOptions: Sendable {
     /// A `UserCredentials` to use spawning the subprocess
     /// as a different user
     public struct UserCredentials: Sendable, Hashable {
-        // The name of the user. This is the name
-        // of the user account to run as.
+        /// The name of the user.
+        ///
+        /// This is the name of the user account to run as.
         public var username: String
-        // The clear-text password for the account.
+        /// The clear-text password for the account.
         public var password: String
-        // The name of the domain or server whose account database
-        // contains the account.
+        /// The name of the domain or server whose account database
+        /// contains the account.
         public var domain: String?
     }
 
@@ -362,7 +501,7 @@ public struct PlatformOptions: Sendable {
         public static let inherit: Self = .init(.inherit)
     }
 
-    /// `ConsoleBehavior` defines how should the window appear
+    /// `WindowStyle` defines how should the window appear
     /// when spawning a new process
     public struct WindowStyle: Sendable, Hashable {
         internal enum Storage: Sendable, Hashable {
@@ -435,6 +574,7 @@ public struct PlatformOptions: Sendable {
             ) throws -> Void
         )? = nil
 
+    /// Create platform options with the default values.
     public init() {}
 }
 
@@ -452,10 +592,12 @@ extension PlatformOptions: CustomStringConvertible, CustomDebugStringConvertible
             """
     }
 
+    /// A textual representation of the platform options.
     public var description: String {
         return self.description(withIndent: 0)
     }
 
+    /// A debug-oriented textual representation of the platform options.
     public var debugDescription: String {
         return self.description(withIndent: 0)
     }
@@ -464,7 +606,7 @@ extension PlatformOptions: CustomStringConvertible, CustomDebugStringConvertible
 // MARK: - Process Monitoring
 @Sendable
 internal func monitorProcessTermination(
-    forProcessWithIdentifier pid: ProcessIdentifier
+    for processIdentifier: ProcessIdentifier
 ) async throws -> TerminationStatus {
     // Once the continuation resumes, it will need to unregister the wait, so
     // yield the wait handle back to the calling scope.
@@ -474,17 +616,8 @@ internal func monitorProcessTermination(
             _ = UnregisterWait(waitHandle)
         }
     }
-    guard
-        let processHandle = OpenProcess(
-            DWORD(PROCESS_QUERY_INFORMATION | SYNCHRONIZE),
-            false,
-            pid.value
-        )
-    else {
-        return .exited(1)
-    }
 
-    try? await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
         // Set up a callback that immediately resumes the continuation and does no
         // other work.
         let context = Unmanaged.passRetained(continuation as AnyObject).toOpaque()
@@ -500,7 +633,7 @@ internal func monitorProcessTermination(
         guard
             RegisterWaitForSingleObject(
                 &waitHandle,
-                processHandle,
+                processIdentifier.processDescriptor,
                 callback,
                 context,
                 INFINITE,
@@ -518,7 +651,7 @@ internal func monitorProcessTermination(
     }
 
     var status: DWORD = 0
-    guard GetExitCodeProcess(processHandle, &status) else {
+    guard GetExitCodeProcess(processIdentifier.processDescriptor, &status) else {
         // The child process terminated but we couldn't get its status back.
         // Assume generic failure.
         return .exited(1)
@@ -536,30 +669,7 @@ extension Execution {
     /// Terminate the current subprocess with the given exit code
     /// - Parameter exitCode: The exit code to use for the subprocess.
     public func terminate(withExitCode exitCode: DWORD) throws {
-        try Self.terminate(self.processIdentifier, withExitCode: exitCode)
-    }
-
-    internal static func terminate(
-        _ processIdentifier: ProcessIdentifier,
-        withExitCode exitCode: DWORD
-    ) throws {
-        guard
-            let processHandle = OpenProcess(
-                // PROCESS_ALL_ACCESS
-                DWORD(STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFFF),
-                false,
-                processIdentifier.value
-            )
-        else {
-            throw SubprocessError(
-                code: .init(.failedToTerminate),
-                underlyingError: .init(rawValue: GetLastError())
-            )
-        }
-        defer {
-            CloseHandle(processHandle)
-        }
-        guard TerminateProcess(processHandle, exitCode) else {
+        guard TerminateProcess(self.processIdentifier.processDescriptor, exitCode) else {
             throw SubprocessError(
                 code: .init(.failedToTerminate),
                 underlyingError: .init(rawValue: GetLastError())
@@ -569,23 +679,6 @@ extension Execution {
 
     /// Suspend the current subprocess
     public func suspend() throws {
-        guard
-            let processHandle = OpenProcess(
-                // PROCESS_ALL_ACCESS
-                DWORD(STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFFF),
-                false,
-                self.processIdentifier.value
-            )
-        else {
-            throw SubprocessError(
-                code: .init(.failedToSuspend),
-                underlyingError: .init(rawValue: GetLastError())
-            )
-        }
-        defer {
-            CloseHandle(processHandle)
-        }
-
         let NTSuspendProcess: (@convention(c) (HANDLE) -> LONG)? =
             unsafeBitCast(
                 GetProcAddress(
@@ -600,7 +693,7 @@ extension Execution {
                 underlyingError: .init(rawValue: GetLastError())
             )
         }
-        guard NTSuspendProcess(processHandle) >= 0 else {
+        guard NTSuspendProcess(self.processIdentifier.processDescriptor) >= 0 else {
             throw SubprocessError(
                 code: .init(.failedToSuspend),
                 underlyingError: .init(rawValue: GetLastError())
@@ -610,23 +703,6 @@ extension Execution {
 
     /// Resume the current subprocess after suspension
     public func resume() throws {
-        guard
-            let processHandle = OpenProcess(
-                // PROCESS_ALL_ACCESS
-                DWORD(STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0xFFFF),
-                false,
-                self.processIdentifier.value
-            )
-        else {
-            throw SubprocessError(
-                code: .init(.failedToResume),
-                underlyingError: .init(rawValue: GetLastError())
-            )
-        }
-        defer {
-            CloseHandle(processHandle)
-        }
-
         let NTResumeProcess: (@convention(c) (HANDLE) -> LONG)? =
             unsafeBitCast(
                 GetProcAddress(
@@ -641,7 +717,7 @@ extension Execution {
                 underlyingError: .init(rawValue: GetLastError())
             )
         }
-        guard NTResumeProcess(processHandle) >= 0 else {
+        guard NTResumeProcess(self.processIdentifier.processDescriptor) >= 0 else {
             throw SubprocessError(
                 code: .init(.failedToResume),
                 underlyingError: .init(rawValue: GetLastError())
@@ -699,23 +775,164 @@ extension Executable {
             return executablePath.string
         }
     }
+
+    /// `CreateProcessW` allows users to specify the executable path via
+    /// `lpApplicationName` or via `lpCommandLine`. However, only `lpCommandLine` supports
+    /// path searching, whereas `lpApplicationName` does not. In order to support the
+    /// "argument 0 override" feature, Subprocess must use `lpApplicationName` instead of
+    /// relying on `lpCommandLine` (so we can potentially set a different value for `lpCommandLine`).
+    ///
+    /// This method replicates the executable searching behavior of `CreateProcessW`'s
+    /// `lpCommandLine`. Specifically, it follows the steps listed in `CreateProcessW`'s documentation:
+    ///
+    /// 1. The directory from which the application loaded.
+    /// 2. The current directory for the parent process.
+    /// 3. The 32-bit Windows system directory.
+    /// 4. The 16-bit Windows system directory.
+    /// 5. The Windows directory.
+    /// 6. The directories that are listed in the PATH environment variable.
+    ///
+    /// For more info:
+    /// https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw
+    internal func possibleExecutablePaths(
+        withPathValue pathValue: String?
+    ) -> _OrderedSet<String> {
+        func insertExecutableAddingExtension(
+            _ name: String,
+            currentPath: String,
+            pathExtensions: _OrderedSet<String>,
+            storage: inout _OrderedSet<String>
+        ) {
+            let fullPath = FilePath(currentPath).appending(name)
+            if !name.hasExtension() {
+                for ext in pathExtensions {
+                    var path = fullPath
+                    path.extension = ext
+                    storage.insert(path.string)
+                }
+            } else {
+                storage.insert(fullPath.string)
+            }
+        }
+
+        switch self.storage {
+        case .executable(let name):
+            var possiblePaths: _OrderedSet<String> = .init()
+            let currentEnvironmentValues = Environment.currentEnvironmentValues()
+            // If `name` does not include extensions, we need to try these extensions
+            var pathExtensions: _OrderedSet<String> = _OrderedSet(["com", "exe", "bat", "cmd"])
+            if let extensionList = currentEnvironmentValues["PATHEXT"] {
+                for var ext in extensionList.split(separator: ";") {
+                    ext.removeFirst(1)
+                    pathExtensions.insert(String(ext).lowercased())
+                }
+            }
+            // 1. The directory from which the application loaded.
+            let applicationDirectory = try? fillNullTerminatedWideStringBuffer(
+                initialSize: DWORD(MAX_PATH), maxSize: DWORD(Int16.max)
+            ) {
+                return GetModuleFileNameW(nil, $0.baseAddress, DWORD($0.count))
+            }
+            if let applicationDirectory {
+                insertExecutableAddingExtension(
+                    name,
+                    currentPath: FilePath(applicationDirectory).removingLastComponent().string,
+                    pathExtensions: pathExtensions,
+                    storage: &possiblePaths
+                )
+            }
+            // 2. Current directory
+            let directorySize = GetCurrentDirectoryW(0, nil)
+            let currentDirectory = try? fillNullTerminatedWideStringBuffer(
+                initialSize: directorySize >= 0 ? directorySize : DWORD(MAX_PATH),
+                maxSize: DWORD(Int16.max)
+            ) {
+                return GetCurrentDirectoryW(DWORD($0.count), $0.baseAddress)
+            }
+            if let currentDirectory {
+                insertExecutableAddingExtension(
+                    name,
+                    currentPath: currentDirectory,
+                    pathExtensions: pathExtensions,
+                    storage: &possiblePaths
+                )
+            }
+            // 3. System directory (System32)
+            let systemDirectorySize = GetSystemDirectoryW(nil, 0)
+            let systemDirectory = try? fillNullTerminatedWideStringBuffer(
+                initialSize: systemDirectorySize >= 0 ? systemDirectorySize : DWORD(MAX_PATH),
+                maxSize: DWORD(Int16.max)
+            ) {
+                return GetSystemDirectoryW($0.baseAddress, DWORD($0.count))
+            }
+            if let systemDirectory {
+                insertExecutableAddingExtension(
+                    name,
+                    currentPath: systemDirectory,
+                    pathExtensions: pathExtensions,
+                    storage: &possiblePaths
+                )
+            }
+            // 4. The Windows directory
+            let windowsDirectorySize = GetWindowsDirectoryW(nil, 0)
+            let windowsDirectory = try? fillNullTerminatedWideStringBuffer(
+                initialSize: windowsDirectorySize >= 0 ? windowsDirectorySize : DWORD(MAX_PATH),
+                maxSize: DWORD(Int16.max)
+            ) {
+                return GetWindowsDirectoryW($0.baseAddress, DWORD($0.count))
+            }
+            if let windowsDirectory {
+                insertExecutableAddingExtension(
+                    name,
+                    currentPath: windowsDirectory,
+                    pathExtensions: pathExtensions,
+                    storage: &possiblePaths
+                )
+
+                // 5. 16 bit Systen Directory
+                // Windows documentation stats that "No such standard function
+                // (similar to GetSystemDirectory) exists for the 16-bit system folder".
+                // Use "\(windowsDirectory)\System" instead
+                let systemDirectory16 = FilePath(windowsDirectory).appending("System")
+                insertExecutableAddingExtension(
+                    name,
+                    currentPath: systemDirectory16.string,
+                    pathExtensions: pathExtensions,
+                    storage: &possiblePaths
+                )
+            }
+            // 6. The directories that are listed in the PATH environment variable
+            if let pathValue {
+                let searchPaths = pathValue.split(separator: ";").map { String($0) }
+                for possiblePath in searchPaths {
+                    insertExecutableAddingExtension(
+                        name,
+                        currentPath: possiblePath,
+                        pathExtensions: pathExtensions,
+                        storage: &possiblePaths
+                    )
+                }
+            }
+            return possiblePaths
+        case .path(let path):
+            return _OrderedSet([path.string])
+        }
+    }
 }
 
 // MARK: - Environment Resolution
 extension Environment {
-    internal static let pathVariableName = "Path"
-
     internal func pathValue() -> String? {
         switch self.config {
         case .inherit(let overrides):
             // If PATH value exists in overrides, use it
-            if let value = overrides[Self.pathVariableName] {
+            if let value = overrides[.path] {
                 return value
             }
             // Fall back to current process
-            return Self.currentEnvironmentValues()[Self.pathVariableName]
+            return Self.currentEnvironmentValues()[.path]
         case .custom(let fullEnvironment):
-            if let value = fullEnvironment[Self.pathVariableName] {
+            if let value = fullEnvironment[.path] {
                 return value
             }
             return nil
@@ -743,21 +960,38 @@ extension Environment {
 
 // MARK: - ProcessIdentifier
 
-/// A platform independent identifier for a subprocess.
-public struct ProcessIdentifier: Sendable, Hashable, Codable {
+/// A platform-independent identifier for a subprocess.
+public struct ProcessIdentifier: Sendable, Hashable {
     /// Windows specific process identifier value
     public let value: DWORD
+    /// Process handle for current execution.
+    public nonisolated(unsafe) let processDescriptor: HANDLE
+    /// Main thread handle for current execution.
+    public nonisolated(unsafe) let threadHandle: HANDLE
 
-    internal init(value: DWORD) {
+    internal init(value: DWORD, processDescriptor: HANDLE, threadHandle: HANDLE) {
         self.value = value
+        self.processDescriptor = processDescriptor
+        self.threadHandle = threadHandle
+    }
+
+    internal func close() {
+        guard CloseHandle(self.threadHandle) else {
+            fatalError("Failed to close thread HANDLE: \(SubprocessError.UnderlyingError(rawValue: GetLastError()))")
+        }
+        guard CloseHandle(self.processDescriptor) else {
+            fatalError("Failed to close process HANDLE: \(SubprocessError.UnderlyingError(rawValue: GetLastError()))")
+        }
     }
 }
 
 extension ProcessIdentifier: CustomStringConvertible, CustomDebugStringConvertible {
+    /// A textual representation of the process identifier.
     public var description: String {
         return "(processID: \(self.value))"
     }
 
+    /// A debug-oriented textual representation of the process identifier.
     public var debugDescription: String {
         return description
     }
@@ -765,14 +999,14 @@ extension ProcessIdentifier: CustomStringConvertible, CustomDebugStringConvertib
 
 // MARK: - Private Utils
 extension Configuration {
-    private func preSpawn() throws -> (
+    private func preSpawn(withPossibleExecutablePath executablePath: String) throws -> (
         applicationName: String?,
         commandAndArgs: String,
         environment: String,
         intendedWorkingDir: String?
     ) {
         // Prepare environment
-        var env: [String: String] = [:]
+        var env: [Environment.Key: String] = [:]
         switch self.environment.config {
         case .custom(let customValues):
             // Use the custom values directly
@@ -781,43 +1015,41 @@ extension Configuration {
             // Combine current environment
             env = Environment.currentEnvironmentValues()
             for (key, value) in updateValues {
-                env.updateValue(value, forKey: key)
+                if let value {
+                    // Update env with ew value
+                    env.updateValue(value, forKey: key)
+                } else {
+                    // If `value` is `nil`, unset this value from env
+                    env.removeValue(forKey: key)
+                }
             }
         }
         // On Windows, the PATH is required in order to locate dlls needed by
         // the process so we should also pass that to the child
-        let pathVariableName = Environment.pathVariableName
-        if env[pathVariableName] == nil,
-            let parentPath = Environment.currentEnvironmentValues()[pathVariableName]
+        if env[.path] == nil,
+            let parentPath = Environment.currentEnvironmentValues()[.path]
         {
-            env[pathVariableName] = parentPath
+            env[.path] = parentPath
         }
         // The environment string must be terminated by a double
         // null-terminator.  Otherwise, CreateProcess will fail with
         // INVALID_PARMETER.
         let environmentString =
             env.map {
-                $0.key + "=" + $0.value
+                $0.key.rawValue + "=" + $0.value
             }.joined(separator: "\0") + "\0\0"
 
         // Prepare arguments
         let (
             applicationName,
             commandAndArgs
-        ) = try self.generateWindowsCommandAndAgruments()
-        // Validate workingDir
-        if let workingDirectory = self.workingDirectory?.string {
-            guard Self.pathAccessible(workingDirectory) else {
-                throw SubprocessError(
-                    code: .init(
-                        .failedToChangeWorkingDirectory(workingDirectory)
-                    ),
-                    underlyingError: nil
-                )
-            }
-        }
+        ) = try self.generateWindowsCommandAndArguments(
+            withPossibleExecutablePath: executablePath
+        )
+        // Omit applicationName (and therefore rely on commandAndArgs
+        // for executable path) if we don't need to override arg0
         return (
-            applicationName: applicationName,
+            applicationName: self.arguments.executablePathOverride == nil ? nil : applicationName,
             commandAndArgs: commandAndArgs,
             environment: environmentString,
             intendedWorkingDir: self.workingDirectory?.string
@@ -825,7 +1057,7 @@ extension Configuration {
     }
 
     private func generateCreateProcessFlag() -> DWORD {
-        var flags = CREATE_UNICODE_ENVIRONMENT
+        var flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
         switch self.platformOptions.consoleBehavior.storage {
         case .createNew:
             flags |= CREATE_NEW_CONSOLE
@@ -840,26 +1072,33 @@ extension Configuration {
         return DWORD(flags)
     }
 
-    private func generateStartupInfo(
-        withInputRead inputReadFileDescriptor: borrowing TrackedFileDescriptor?,
-        inputWrite inputWriteFileDescriptor: borrowing TrackedFileDescriptor?,
-        outputRead outputReadFileDescriptor: borrowing TrackedFileDescriptor?,
-        outputWrite outputWriteFileDescriptor: borrowing TrackedFileDescriptor?,
-        errorRead errorReadFileDescriptor: borrowing TrackedFileDescriptor?,
-        errorWrite errorWriteFileDescriptor: borrowing TrackedFileDescriptor?,
-    ) throws -> STARTUPINFOW {
-        var info: STARTUPINFOW = STARTUPINFOW()
-        info.cb = DWORD(MemoryLayout<STARTUPINFOW>.size)
-        info.dwFlags |= DWORD(STARTF_USESTDHANDLES)
+    private func withStartupInfoEx<Result>(
+        inputRead inputReadFileDescriptor: borrowing IODescriptor?,
+        inputWrite inputWriteFileDescriptor: borrowing IODescriptor?,
+        outputRead outputReadFileDescriptor: borrowing IODescriptor?,
+        outputWrite outputWriteFileDescriptor: borrowing IODescriptor?,
+        errorRead errorReadFileDescriptor: borrowing IODescriptor?,
+        errorWrite errorWriteFileDescriptor: borrowing IODescriptor?,
+        _ body: (UnsafeMutablePointer<STARTUPINFOEXW>) async throws -> Result
+    ) async throws -> Result {
+        var info: STARTUPINFOEXW = STARTUPINFOEXW()
+        info.StartupInfo.cb = DWORD(MemoryLayout.size(ofValue: info))
+        info.StartupInfo.dwFlags |= DWORD(STARTF_USESTDHANDLES)
 
         if self.platformOptions.windowStyle.storage != .normal {
-            info.wShowWindow = self.platformOptions.windowStyle.platformStyle
-            info.dwFlags |= DWORD(STARTF_USESHOWWINDOW)
+            info.StartupInfo.wShowWindow = self.platformOptions.windowStyle.platformStyle
+            info.StartupInfo.dwFlags |= DWORD(STARTF_USESHOWWINDOW)
         }
         // Bind IOs
+        // Keep track of the explicitly list HANDLE to be inherited by the child process
+        // This emulate `posix_spawn`'s `POSIX_SPAWN_CLOEXEC_DEFAULT`
+        var inheritedHandles: Set<HANDLE> = Set()
         // Input
         if inputReadFileDescriptor != nil {
-            info.hStdInput = inputReadFileDescriptor!.platformDescriptor()
+            let inputHandle = inputReadFileDescriptor!.platformDescriptor()
+            SetHandleInformation(inputHandle, DWORD(HANDLE_FLAG_INHERIT), DWORD(HANDLE_FLAG_INHERIT))
+            info.StartupInfo.hStdInput = inputHandle
+            inheritedHandles.insert(inputHandle)
         }
         if inputWriteFileDescriptor != nil {
             // Set parent side to be uninheritable
@@ -871,7 +1110,10 @@ extension Configuration {
         }
         // Output
         if outputWriteFileDescriptor != nil {
-            info.hStdOutput = outputWriteFileDescriptor!.platformDescriptor()
+            let outputHandle = outputWriteFileDescriptor!.platformDescriptor()
+            SetHandleInformation(outputHandle, DWORD(HANDLE_FLAG_INHERIT), DWORD(HANDLE_FLAG_INHERIT))
+            info.StartupInfo.hStdOutput = outputHandle
+            inheritedHandles.insert(outputHandle)
         }
         if outputReadFileDescriptor != nil {
             // Set parent side to be uninheritable
@@ -883,7 +1125,10 @@ extension Configuration {
         }
         // Error
         if errorWriteFileDescriptor != nil {
-            info.hStdError = errorWriteFileDescriptor!.platformDescriptor()
+            let errorHandle = errorWriteFileDescriptor!.platformDescriptor()
+            SetHandleInformation(errorHandle, DWORD(HANDLE_FLAG_INHERIT), DWORD(HANDLE_FLAG_INHERIT))
+            info.StartupInfo.hStdError = errorHandle
+            inheritedHandles.insert(errorHandle)
         }
         if errorReadFileDescriptor != nil {
             // Set parent side to be uninheritable
@@ -893,33 +1138,81 @@ extension Configuration {
                 0
             )
         }
-        return info
+        // Initialize an attribute list of sufficient size for the specified number of
+        // attributes. Alignment is a problem because LPPROC_THREAD_ATTRIBUTE_LIST is
+        // an opaque pointer and we don't know the alignment of the underlying data.
+        // We *should* use the alignment of C's max_align_t, but it is defined using a
+        // C++ using statement on Windows and isn't imported into Swift. So, 16 it is.
+        let alignment = 16
+        var attributeListByteCount = SIZE_T(0)
+        _ = InitializeProcThreadAttributeList(nil, 1, 0, &attributeListByteCount)
+        // We can't use withUnsafeTemporaryAllocation here because body is async
+        let attributeListPtr: UnsafeMutableRawBufferPointer = .allocate(
+            byteCount: Int(attributeListByteCount),
+            alignment: alignment
+        )
+        defer {
+            attributeListPtr.deallocate()
+        }
+
+        let attributeList = LPPROC_THREAD_ATTRIBUTE_LIST(attributeListPtr.baseAddress!)
+        guard InitializeProcThreadAttributeList(attributeList, 1, 0, &attributeListByteCount) else {
+            throw SubprocessError(
+                code: .init(.spawnFailed),
+                underlyingError: .init(rawValue: GetLastError())
+            )
+        }
+        defer {
+            DeleteProcThreadAttributeList(attributeList)
+        }
+
+        let handles = Array(inheritedHandles)
+
+        // Manually allocate an array instead of using withUnsafeMutableBufferPointer, since the
+        // UpdateProcThreadAttribute documentation states that the lpValue pointer must persist
+        // until the attribute list is destroyed using DeleteProcThreadAttributeList.
+        let handlesPointer = UnsafeMutablePointer<HANDLE>.allocate(capacity: handles.count)
+        defer {
+            handlesPointer.deinitialize(count: handles.count)
+            handlesPointer.deallocate()
+        }
+        handlesPointer.initialize(from: handles, count: handles.count)
+        let inheritedHandlesPtr = UnsafeMutableBufferPointer(start: handlesPointer, count: handles.count)
+
+        do {
+            _ = UpdateProcThreadAttribute(
+                attributeList,
+                0,
+                _subprocess_PROC_THREAD_ATTRIBUTE_HANDLE_LIST(),
+                inheritedHandlesPtr.baseAddress!,
+                SIZE_T(MemoryLayout<HANDLE>.stride * inheritedHandlesPtr.count),
+                nil,
+                nil
+            )
+
+            info.lpAttributeList = attributeList
+        }
+        return try await body(&info)
     }
 
-    private func generateWindowsCommandAndAgruments() throws -> (
+    private func generateWindowsCommandAndArguments(
+        withPossibleExecutablePath executablePath: String
+    ) throws -> (
         applicationName: String?,
         commandAndArgs: String
     ) {
-        // CreateProcess accepts partial names
-        let executableNameOrPath: String
-        switch self.executable.storage {
-        case .path(let path):
-            executableNameOrPath = path.string
-        case .executable(let name):
-            // Technically CreateProcessW accepts just the name
-            // of the executable, therefore we don't need to
-            // actually resolve the path. However, to maintain
-            // the same behavior as other platforms, still check
-            // here to make sure the executable actually exists
-            do {
-                _ = try self.executable.resolveExecutablePath(
-                    withPathValue: self.environment.pathValue()
-                )
-            } catch {
-                throw error
-            }
-            executableNameOrPath = name
-        }
+        // CreateProcessW behavior:
+        // - lpApplicationName: The actual executable path to run (can be NULL)
+        // - lpCommandLine: The command line string passed to the process
+        //
+        // If both are specified:
+        // - Windows runs the exe from lpApplicationName
+        // - The new process receives lpCommandLine as-is via GetCommandLine()
+        // - argv[0] is parsed from lpCommandLine, NOT from lpApplicationName
+        //
+        // For Unix-style argv[0] override (where argv[0] differs from actual exe):
+        // Set lpApplicationName = "C:\\path\\to\\real.exe"
+        // Set lpCommandLine = "fake_name.exe arg1 arg2"
         var args = self.arguments.storage.map {
             guard case .string(let stringValue) = $0 else {
                 // We should never get here since the API
@@ -928,22 +1221,16 @@ extension Configuration {
             }
             return stringValue
         }
-        // The first parameter of CreateProcessW, `lpApplicationName`
-        // is optional. If it's nil, CreateProcessW uses argument[0]
-        // as the execuatble name.
-        // We should only set lpApplicationName if it's different from
-        // argument[0] (i.e. executablePathOverride)
-        var applicationName: String? = nil
+
         if case .string(let overrideName) = self.arguments.executablePathOverride {
             // Use the override as argument0 and set applicationName
             args.insert(overrideName, at: 0)
-            applicationName = executableNameOrPath
         } else {
             // Set argument[0] to be executableNameOrPath
-            args.insert(executableNameOrPath, at: 0)
+            args.insert(executablePath, at: 0)
         }
         return (
-            applicationName: applicationName,
+            applicationName: executablePath,
             commandAndArgs: self.quoteWindowsCommandLine(args)
         )
     }
@@ -1018,8 +1305,6 @@ extension Configuration {
 // MARK: - Type alias
 internal typealias PlatformFileDescriptor = HANDLE
 
-internal typealias TrackedPlatformDiskIO = TrackedFileDescriptor
-
 // MARK: - Pipe Support
 extension FileDescriptor {
     // NOTE: Not the same as SwiftSystem's FileDescriptor.pipe, which has different behavior,
@@ -1064,172 +1349,6 @@ extension FileDescriptor {
 
     var platformDescriptor: PlatformFileDescriptor {
         return HANDLE(bitPattern: _get_osfhandle(self.rawValue))!
-    }
-}
-
-extension FileDescriptor {
-    internal func read(upToLength maxLength: Int) async throws -> [UInt8]? {
-        return try await withCheckedThrowingContinuation { continuation in
-            self.readUntilEOF(
-                upToLength: maxLength
-            ) { result in
-                switch result {
-                case .failure(let error):
-                    continuation.resume(throwing: error)
-                case .success(let bytes):
-                    continuation.resume(returning: bytes)
-                }
-            }
-        }
-    }
-
-    internal func readUntilEOF(
-        upToLength maxLength: Int,
-        resultHandler: @Sendable @escaping (Swift.Result<[UInt8], any (Error & Sendable)>) -> Void
-    ) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            var totalBytesRead: Int = 0
-            var lastError: DWORD? = nil
-            let values = [UInt8](
-                unsafeUninitializedCapacity: maxLength
-            ) { buffer, initializedCount in
-                while true {
-                    guard let baseAddress = buffer.baseAddress else {
-                        initializedCount = 0
-                        break
-                    }
-                    let bufferPtr = baseAddress.advanced(by: totalBytesRead)
-                    var bytesRead: DWORD = 0
-                    let readSucceed = ReadFile(
-                        self.platformDescriptor,
-                        UnsafeMutableRawPointer(mutating: bufferPtr),
-                        DWORD(maxLength - totalBytesRead),
-                        &bytesRead,
-                        nil
-                    )
-                    if !readSucceed {
-                        // Windows throws ERROR_BROKEN_PIPE when the pipe is closed
-                        let error = GetLastError()
-                        if error == ERROR_BROKEN_PIPE {
-                            // We are done reading
-                            initializedCount = totalBytesRead
-                        } else {
-                            // We got some error
-                            lastError = error
-                            initializedCount = 0
-                        }
-                        break
-                    } else {
-                        // We successfully read the current round
-                        totalBytesRead += Int(bytesRead)
-                    }
-
-                    if totalBytesRead >= maxLength {
-                        initializedCount = min(maxLength, totalBytesRead)
-                        break
-                    }
-                }
-            }
-            if let lastError = lastError {
-                let windowsError = SubprocessError(
-                    code: .init(.failedToReadFromSubprocess),
-                    underlyingError: .init(rawValue: lastError)
-                )
-                resultHandler(.failure(windowsError))
-            } else {
-                resultHandler(.success(values))
-            }
-        }
-    }
-}
-
-extension TrackedFileDescriptor {
-    internal consuming func createPlatformDiskIO() -> TrackedPlatformDiskIO {
-        return .init(
-            self.fileDescriptor,
-            closeWhenDone: self.closeWhenDone
-        )
-    }
-
-    internal func readUntilEOF(
-        upToLength maxLength: Int,
-        resultHandler: @Sendable @escaping (Swift.Result<[UInt8], any (Error & Sendable)>) -> Void
-    ) {
-        self.fileDescriptor.readUntilEOF(
-            upToLength: maxLength,
-            resultHandler: resultHandler
-        )
-    }
-
-#if SubprocessSpan
-    internal func write(
-        _ span: borrowing RawSpan
-    ) async throws -> Int {
-        let fileDescriptor = self.fileDescriptor
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int, any Error>) in
-            span.withUnsafeBytes { ptr in
-                // TODO: Use WriteFileEx for asyc here
-                Self.write(
-                    ptr,
-                    to: fileDescriptor
-                ) { writtenLength, error in
-                    if let error = error {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume(returning: writtenLength)
-                    }
-                }
-            }
-        }
-    }
-#endif
-
-    internal func write(
-        _ array: [UInt8]
-    ) async throws -> Int {
-        try await withCheckedThrowingContinuation { continuation in
-            // TODO: Figure out a better way to asynchronously write
-            let fd = self.fileDescriptor
-            DispatchQueue.global(qos: .userInitiated).async {
-                array.withUnsafeBytes {
-                    Self.write(
-                        $0,
-                        to: fd
-                    ) { writtenLength, error in
-                        if let error = error {
-                            continuation.resume(throwing: error)
-                        } else {
-                            continuation.resume(returning: writtenLength)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    internal static func write(
-        _ ptr: UnsafeRawBufferPointer,
-        to fileDescriptor: FileDescriptor,
-        completion: @escaping (Int, Swift.Error?) -> Void
-    ) {
-        let handle = HANDLE(bitPattern: _get_osfhandle(fileDescriptor.rawValue))!
-        var writtenBytes: DWORD = 0
-        let writeSucceed = WriteFile(
-            handle,
-            ptr.baseAddress,
-            DWORD(ptr.count),
-            &writtenBytes,
-            nil
-        )
-        if !writeSucceed {
-            let error = SubprocessError(
-                code: .init(.failedToWriteToSubprocess),
-                underlyingError: .init(rawValue: GetLastError())
-            )
-            completion(Int(writtenBytes), error)
-        } else {
-            completion(Int(writtenBytes), nil)
-        }
     }
 }
 
@@ -1303,7 +1422,8 @@ extension String {
                     base[0] == UInt16(UInt8._backslash),
                     base[1] == UInt16(UInt8._backslash),
                     base[2] == UInt16(UInt8._period),
-                    base[3] == UInt16(UInt8._backslash) {
+                    base[3] == UInt16(UInt8._backslash)
+                {
                     return try body(base)
                 }
 
@@ -1326,6 +1446,11 @@ extension String {
             }
         }
     }
+
+    internal func hasExtension() -> Bool {
+        let components = self.split(separator: ".")
+        return components.count > 1 && components.last?.count == 3
+    }
 }
 
 @inline(__always)
@@ -1343,8 +1468,8 @@ fileprivate func SUCCEEDED(_ hr: HRESULT) -> Bool {
     hr >= 0
 }
 
-// This is a non-standard extension to the Windows SDK that allows us to convert
-// an HRESULT to a Win32 error code.
+// This is a non-standard extension to the Windows SDK that allows us to convert an
+// HRESULT to a Win32 error code.
 @inline(__always)
 fileprivate func WIN32_FROM_HRESULT(_ hr: HRESULT) -> DWORD {
     if SUCCEEDED(hr) { return DWORD(ERROR_SUCCESS) }
@@ -1365,4 +1490,41 @@ extension UInt8 {
     }
 }
 
-#endif  // canImport(WinSDK)
+/// Calls a Win32 API function that fills a (potentially long path) null-terminated string buffer by continually attempting to allocate more memory up until the true max path is reached.
+/// This is especially useful for protecting against race conditions like with GetCurrentDirectoryW where the measured length may no longer be valid on subsequent calls.
+/// - parameter initialSize: Initial size of the buffer (including the null terminator) to allocate to hold the returned string.
+/// - parameter maxSize: Maximum size of the buffer (including the null terminator) to allocate to hold the returned string.
+/// - parameter body: Closure to call the Win32 API function to populate the provided buffer.
+/// Should return the number of UTF-16 code units (not including the null terminator) copied, 0 to indicate an error.
+/// If the buffer is not of sufficient size, should return a value greater than or equal to the size of the buffer.
+internal func fillNullTerminatedWideStringBuffer(
+    initialSize: DWORD,
+    maxSize: DWORD,
+    _ body: (UnsafeMutableBufferPointer<WCHAR>) throws -> DWORD
+) throws -> String {
+    var bufferCount = max(1, min(initialSize, maxSize))
+    while bufferCount <= maxSize {
+        if let result = try withUnsafeTemporaryAllocation(
+            of: WCHAR.self, capacity: Int(bufferCount),
+            { buffer in
+                let count = try body(buffer)
+                switch count {
+                case 0:
+                    throw SubprocessError.UnderlyingError(rawValue: GetLastError())
+                case 1..<DWORD(buffer.count):
+                    let result = String(decodingCString: buffer.baseAddress!, as: UTF16.self)
+                    assert(result.utf16.count == count, "Parsed UTF-16 count \(result.utf16.count) != reported UTF-16 count \(count)")
+                    return result
+                default:
+                    bufferCount *= 2
+                    return nil
+                }
+            })
+        {
+            return result
+        }
+    }
+    throw SubprocessError.UnderlyingError(rawValue: DWORD(ERROR_INSUFFICIENT_BUFFER))
+}
+
+#endif // canImport(WinSDK)

@@ -17,23 +17,22 @@
 
 // MARK: - Collected Result
 
-/// Run an executable with given parameters asynchronously and returns
-/// a `CollectedResult` containing the output of the child process.
+/// Run an executable with given parameters asynchronously and return a
+/// collected result that contains the output of the child process.
 /// - Parameters:
 ///   - executable: The executable to run.
 ///   - arguments: The arguments to pass to the executable.
 ///   - environment: The environment in which to run the executable.
 ///   - workingDirectory: The working directory in which to run the executable.
-///   - platformOptions: The platform specific options to use
-///     when running the executable.
+///   - platformOptions: The platform-specific options to use when running the executable.
 ///   - input: The input to send to the executable.
 ///   - output: The method to use for redirecting the standard output.
 ///   - error: The method to use for redirecting the standard error.
-/// - Returns a CollectedResult containing the result of the run.
+/// - Returns: a `CollectedResult` containing the result of the run.
 public func run<
     Input: InputProtocol,
     Output: OutputProtocol,
-    Error: OutputProtocol
+    Error: ErrorOutputProtocol
 >(
     _ executable: Executable,
     arguments: Arguments = [],
@@ -41,7 +40,7 @@ public func run<
     workingDirectory: FilePath? = nil,
     platformOptions: PlatformOptions = PlatformOptions(),
     input: Input = .none,
-    output: Output = .string,
+    output: Output,
     error: Error = .discarded
 ) async throws -> CollectedResult<Output, Error> {
     let configuration = Configuration(
@@ -59,24 +58,23 @@ public func run<
     )
 }
 
-/// Run an executable with given parameters asynchronously and returns
-/// a `CollectedResult` containing the output of the child process.
+#if SubprocessSpan
+/// Run an executable with given parameters asynchronously and return a
+/// collected result that contains the output of the child process.
 /// - Parameters:
 ///   - executable: The executable to run.
 ///   - arguments: The arguments to pass to the executable.
 ///   - environment: The environment in which to run the executable.
 ///   - workingDirectory: The working directory in which to run the executable.
-///   - platformOptions: The platform specific options to use
-///     when running the executable.
+///   - platformOptions: The platform-specific options to use when running the executable.
 ///   - input: span to write to subprocess' standard input.
 ///   - output: The method to use for redirecting the standard output.
 ///   - error: The method to use for redirecting the standard error.
-/// - Returns a CollectedResult containing the result of the run.
-#if SubprocessSpan
+/// - Returns: a CollectedResult containing the result of the run.
 public func run<
     InputElement: BitwiseCopyable,
     Output: OutputProtocol,
-    Error: OutputProtocol
+    Error: ErrorOutputProtocol
 >(
     _ executable: Executable,
     arguments: Arguments = [],
@@ -84,7 +82,320 @@ public func run<
     workingDirectory: FilePath? = nil,
     platformOptions: PlatformOptions = PlatformOptions(),
     input: borrowing Span<InputElement>,
-    output: Output = .string,
+    output: Output,
+    error: Error = .discarded
+) async throws -> CollectedResult<Output, Error> {
+    let configuration = Configuration(
+        executable: executable,
+        arguments: arguments,
+        environment: environment,
+        workingDirectory: workingDirectory,
+        platformOptions: platformOptions
+    )
+    return try await run(
+        configuration,
+        input: input,
+        output: output,
+        error: error
+    )
+}
+#endif // SubprocessSpan
+
+// MARK: - Custom Execution Body
+
+/// Run an executable with given parameters and a custom closure
+/// to manage the running subprocess’ lifetime.
+/// - Parameters:
+///   - executable: The executable to run.
+///   - arguments: The arguments to pass to the executable.
+///   - environment: The environment in which to run the executable.
+///   - workingDirectory: The working directory in which to run the executable.
+///   - platformOptions: The platform-specific options to use when running the executable.
+///   - input: The input to send to the executable.
+///   - output: How to manage executable standard output.
+///   - error: How to manage executable standard error.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns: an `ExecutableResult` type containing the return value of the closure.
+public func run<Result, Input: InputProtocol, Output: OutputProtocol, Error: ErrorOutputProtocol>(
+    _ executable: Executable,
+    arguments: Arguments = [],
+    environment: Environment = .inherit,
+    workingDirectory: FilePath? = nil,
+    platformOptions: PlatformOptions = PlatformOptions(),
+    input: Input = .none,
+    output: Output = .discarded,
+    error: Error = .discarded,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Error.OutputType == Void {
+    let configuration = Configuration(
+        executable: executable,
+        arguments: arguments,
+        environment: environment,
+        workingDirectory: workingDirectory,
+        platformOptions: platformOptions
+    )
+    return try await run(
+        configuration,
+        input: input,
+        output: output,
+        error: error,
+        isolation: isolation,
+        body: body
+    )
+}
+
+/// Run an executable with given parameters and a custom closure to manage the
+/// running subprocess' lifetime and stream its standard output.
+/// - Parameters:
+///   - executable: The executable to run.
+///   - arguments: The arguments to pass to the executable.
+///   - environment: The environment in which to run the executable.
+///   - workingDirectory: The working directory in which to run the executable.
+///   - platformOptions: The platform-specific options to use when running the executable.
+///   - input: The input to send to the executable.
+///   - error: How to manage executable standard error.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard error stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process.
+/// - Returns: an `ExecutableResult` type containing the return value of the closure.
+public func run<Result, Input: InputProtocol, Error: ErrorOutputProtocol>(
+    _ executable: Executable,
+    arguments: Arguments = [],
+    environment: Environment = .inherit,
+    workingDirectory: FilePath? = nil,
+    platformOptions: PlatformOptions = PlatformOptions(),
+    input: Input = .none,
+    error: Error = .discarded,
+    preferredBufferSize: Int? = nil,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution, AsyncBufferSequence) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Error.OutputType == Void {
+    let configuration = Configuration(
+        executable: executable,
+        arguments: arguments,
+        environment: environment,
+        workingDirectory: workingDirectory,
+        platformOptions: platformOptions
+    )
+    return try await run(
+        configuration,
+        input: input,
+        error: error,
+        preferredBufferSize: preferredBufferSize,
+        isolation: isolation,
+        body: body
+    )
+}
+
+/// Run an executable with given parameters and a custom closure to manage the
+/// running subprocess' lifetime and stream its standard error.
+/// - Parameters:
+///   - executable: The executable to run.
+///   - arguments: The arguments to pass to the executable.
+///   - environment: The environment in which to run the executable.
+///   - workingDirectory: The working directory in which to run the executable.
+///   - platformOptions: The platform-specific options to use when running the executable.
+///   - input: The input to send to the executable.
+///   - output: How to manage executable standard output.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard error stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns: an `ExecutableResult` type containing the return value of the closure.
+public func run<Result, Input: InputProtocol, Output: OutputProtocol>(
+    _ executable: Executable,
+    arguments: Arguments = [],
+    environment: Environment = .inherit,
+    workingDirectory: FilePath? = nil,
+    platformOptions: PlatformOptions = PlatformOptions(),
+    input: Input = .none,
+    output: Output,
+    preferredBufferSize: Int? = nil,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution, AsyncBufferSequence) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Output.OutputType == Void {
+    let configuration = Configuration(
+        executable: executable,
+        arguments: arguments,
+        environment: environment,
+        workingDirectory: workingDirectory,
+        platformOptions: platformOptions
+    )
+    return try await run(
+        configuration,
+        input: input,
+        output: output,
+        preferredBufferSize: preferredBufferSize,
+        isolation: isolation,
+        body: body
+    )
+}
+
+/// Run an executable with given parameters and a custom closure to manage the
+/// running subprocess' lifetime, write to its standard input, and stream its standard output.
+/// - Parameters:
+///   - executable: The executable to run.
+///   - arguments: The arguments to pass to the executable.
+///   - environment: The environment in which to run the executable.
+///   - workingDirectory: The working directory in which to run the executable.
+///   - platformOptions: The platform-specific options to use when running the executable.
+///   - error: How to manage executable standard error.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard output stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns: An `ExecutableResult` type containing the return value of the closure.
+public func run<Result, Error: ErrorOutputProtocol>(
+    _ executable: Executable,
+    arguments: Arguments = [],
+    environment: Environment = .inherit,
+    workingDirectory: FilePath? = nil,
+    platformOptions: PlatformOptions = PlatformOptions(),
+    error: Error = .discarded,
+    preferredBufferSize: Int? = nil,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution, StandardInputWriter, AsyncBufferSequence) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Error.OutputType == Void {
+    let configuration = Configuration(
+        executable: executable,
+        arguments: arguments,
+        environment: environment,
+        workingDirectory: workingDirectory,
+        platformOptions: platformOptions
+    )
+    return try await run(
+        configuration,
+        error: error,
+        preferredBufferSize: preferredBufferSize,
+        isolation: isolation,
+        body: body
+    )
+}
+
+/// Run an executable with given parameters and a custom closure to manage the
+/// running subprocess' lifetime, write to its standard input, and stream its standard error.
+/// - Parameters:
+///   - executable: The executable to run.
+///   - arguments: The arguments to pass to the executable.
+///   - environment: The environment in which to run the executable.
+///   - workingDirectory: The working directory in which to run the executable.
+///   - platformOptions: The platform-specific options to use when running the executable.
+///   - output: How to manage executable standard output.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard error stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns: An `ExecutableResult` type containing the return value of the closure.
+public func run<Result, Output: OutputProtocol>(
+    _ executable: Executable,
+    arguments: Arguments = [],
+    environment: Environment = .inherit,
+    workingDirectory: FilePath? = nil,
+    platformOptions: PlatformOptions = PlatformOptions(),
+    output: Output,
+    preferredBufferSize: Int? = nil,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution, StandardInputWriter, AsyncBufferSequence) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Output.OutputType == Void {
+    let configuration = Configuration(
+        executable: executable,
+        arguments: arguments,
+        environment: environment,
+        workingDirectory: workingDirectory,
+        platformOptions: platformOptions
+    )
+    return try await run(
+        configuration,
+        output: output,
+        preferredBufferSize: preferredBufferSize,
+        isolation: isolation,
+        body: body
+    )
+}
+
+/// Run an executable with given parameters and a custom closure
+/// to manage the running subprocess’ lifetime, write to its
+/// standard input, and stream its standard output and standard error.
+/// - Parameters:
+///   - executable: The executable to run.
+///   - arguments: The arguments to pass to the executable.
+///   - environment: The environment in which to run the executable.
+///   - workingDirectory: The working directory in which to run the executable.
+///   - platformOptions: The platform-specific options to use when running the executable.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard output and error stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns: an `ExecutableResult` type containing the return value of the closure.
+public func run<Result>(
+    _ executable: Executable,
+    arguments: Arguments = [],
+    environment: Environment = .inherit,
+    workingDirectory: FilePath? = nil,
+    platformOptions: PlatformOptions = PlatformOptions(),
+    preferredBufferSize: Int? = nil,
+    isolation: isolated (any Actor)? = #isolation,
+    body: (
+        (
+            Execution,
+            StandardInputWriter,
+            AsyncBufferSequence,
+            AsyncBufferSequence
+        ) async throws -> Result
+    )
+) async throws -> ExecutionResult<Result> {
+    let configuration = Configuration(
+        executable: executable,
+        arguments: arguments,
+        environment: environment,
+        workingDirectory: workingDirectory,
+        platformOptions: platformOptions
+    )
+    return try await run(
+        configuration,
+        preferredBufferSize: preferredBufferSize,
+        isolation: isolation,
+        body: body
+    )
+}
+
+// MARK: - Configuration Based
+
+#if SubprocessSpan
+/// Run an executable with given configuration asynchronously and returns
+/// a `CollectedResult` containing the output of the child process.
+/// - Parameters:
+///   - configuration: The configuration to run.
+///   - input: span to write to subprocess' standard input.
+///   - output: The method to use for redirecting the standard output.
+///   - error: The method to use for redirecting the standard error.
+/// - Returns a CollectedResult containing the result of the run.
+public func run<
+    InputElement: BitwiseCopyable,
+    Output: OutputProtocol,
+    Error: ErrorOutputProtocol
+>(
+    _ configuration: Configuration,
+    input: borrowing Span<InputElement>,
+    output: Output,
     error: Error = .discarded
 ) async throws -> CollectedResult<Output, Error> {
     typealias RunResult = (
@@ -94,20 +405,14 @@ public func run<
     )
 
     let customInput = CustomWriteInput()
-    let result = try await Configuration(
-        executable: executable,
-        arguments: arguments,
-        environment: environment,
-        workingDirectory: workingDirectory,
-        platformOptions: platformOptions
-    ).run(
+    let result = try await configuration.run(
         input: try customInput.createPipe(),
         output: try output.createPipe(),
         error: try error.createPipe()
     ) { execution, inputIO, outputIO, errorIO in
-        var inputIOBox: TrackedPlatformDiskIO? = consume inputIO
-        var outputIOBox: TrackedPlatformDiskIO? = consume outputIO
-        var errorIOBox: TrackedPlatformDiskIO? = consume errorIO
+        var inputIOBox: IOChannel? = consume inputIO
+        var outputIOBox: IOChannel? = consume outputIO
+        var errorIOBox: IOChannel? = consume errorIO
 
         // Write input, capture output and error in parallel
         async let stdout = try output.captureOutput(from: outputIOBox.take())
@@ -133,340 +438,7 @@ public func run<
         standardError: result.value.standardError
     )
 }
-#endif  // SubprocessSpan
-
-
-// MARK: - Custom Execution Body
-
-/// Run an executable with given parameters and a custom closure
-/// to manage the running subprocess' lifetime and stream its standard output.
-/// - Parameters:
-///   - executable: The executable to run.
-///   - arguments: The arguments to pass to the executable.
-///   - environment: The environment in which to run the executable.
-///   - workingDirectory: The working directory in which to run the executable.
-///   - platformOptions: The platform specific options to use
-///     when running the executable.
-///   - input: The input to send to the executable.
-///   - output: How to manager executable standard output.
-///   - error: How to manager executable standard error.
-///   - isolation: the isolation context to run the body closure.
-///   - body: The custom execution body to manually control the running process
-/// - Returns an executableResult type containing the return value
-///     of the closure.
-public func run<Result, Input: InputProtocol, Output: OutputProtocol, Error: OutputProtocol>(
-    _ executable: Executable,
-    arguments: Arguments = [],
-    environment: Environment = .inherit,
-    workingDirectory: FilePath? = nil,
-    platformOptions: PlatformOptions = PlatformOptions(),
-    input: Input = .none,
-    output: Output = .discarded,
-    error: Error = .discarded,
-    isolation: isolated (any Actor)? = #isolation,
-    body: ((Execution) async throws -> Result)
-) async throws -> ExecutionResult<Result> where Error.OutputType == Void {
-    return try await Configuration(
-        executable: executable,
-        arguments: arguments,
-        environment: environment,
-        workingDirectory: workingDirectory,
-        platformOptions: platformOptions
-    ).run(
-        input: try input.createPipe(),
-        output: try output.createPipe(),
-        error: try error.createPipe()
-    ) { execution, inputIO, outputIO, errorIO in
-        var inputIOBox: TrackedPlatformDiskIO? = consume inputIO
-        return try await withThrowingTaskGroup(
-            of: Void.self,
-            returning: Result.self
-        ) { group in
-            var inputIOContainer: TrackedPlatformDiskIO? = inputIOBox.take()
-            group.addTask {
-                if let inputIO = inputIOContainer.take() {
-                    let writer = StandardInputWriter(diskIO: inputIO)
-                    try await input.write(with: writer)
-                    try await writer.finish()
-                }
-            }
-
-            // Body runs in the same isolation
-            let result = try await body(execution)
-            try await group.waitForAll()
-            return result
-        }
-    }
-}
-
-/// Run an executable with given parameters and a custom closure
-/// to manage the running subprocess' lifetime and stream its standard output.
-/// - Parameters:
-///   - executable: The executable to run.
-///   - arguments: The arguments to pass to the executable.
-///   - environment: The environment in which to run the executable.
-///   - workingDirectory: The working directory in which to run the executable.
-///   - platformOptions: The platform specific options to use
-///     when running the executable.
-///   - input: The input to send to the executable.
-///   - error: How to manager executable standard error.
-///   - isolation: the isolation context to run the body closure.
-///   - body: The custom execution body to manually control the running process
-/// - Returns an executableResult type containing the return value
-///     of the closure.
-public func run<Result, Input: InputProtocol, Error: OutputProtocol>(
-    _ executable: Executable,
-    arguments: Arguments = [],
-    environment: Environment = .inherit,
-    workingDirectory: FilePath? = nil,
-    platformOptions: PlatformOptions = PlatformOptions(),
-    input: Input = .none,
-    error: Error = .discarded,
-    isolation: isolated (any Actor)? = #isolation,
-    body: ((Execution, AsyncBufferSequence) async throws -> Result)
-) async throws -> ExecutionResult<Result> where Error.OutputType == Void {
-    let output = SequenceOutput()
-    return try await Configuration(
-        executable: executable,
-        arguments: arguments,
-        environment: environment,
-        workingDirectory: workingDirectory,
-        platformOptions: platformOptions
-    ).run(
-        input: try input.createPipe(),
-        output: try output.createPipe(),
-        error: try error.createPipe()
-    ) { execution, inputIO, outputIO, errorIO in
-        var inputIOBox: TrackedPlatformDiskIO? = consume inputIO
-        var outputIOBox: TrackedPlatformDiskIO? = consume outputIO
-        return try await withThrowingTaskGroup(
-            of: Void.self,
-            returning: Result.self
-        ) { group in
-            var inputIOContainer: TrackedPlatformDiskIO? = inputIOBox.take()
-            group.addTask {
-                if let inputIO = inputIOContainer.take() {
-                    let writer = StandardInputWriter(diskIO: inputIO)
-                    try await input.write(with: writer)
-                    try await writer.finish()
-                }
-            }
-
-            // Body runs in the same isolation
-            let outputSequence = AsyncBufferSequence(diskIO: outputIOBox.take()!.consumeDiskIO())
-            let result = try await body(execution, outputSequence)
-            try await group.waitForAll()
-            return result
-        }
-    }
-}
-
-/// Run an executable with given parameters and a custom closure
-/// to manage the running subprocess' lifetime and stream its standard error.
-/// - Parameters:
-///   - executable: The executable to run.
-///   - arguments: The arguments to pass to the executable.
-///   - environment: The environment in which to run the executable.
-///   - workingDirectory: The working directory in which to run the executable.
-///   - platformOptions: The platform specific options to use
-///     when running the executable.
-///   - input: The input to send to the executable.
-///   - output: How to manager executable standard output.
-///   - isolation: the isolation context to run the body closure.
-///   - body: The custom execution body to manually control the running process
-/// - Returns an executableResult type containing the return value
-///     of the closure.
-public func run<Result, Input: InputProtocol, Output: OutputProtocol>(
-    _ executable: Executable,
-    arguments: Arguments = [],
-    environment: Environment = .inherit,
-    workingDirectory: FilePath? = nil,
-    platformOptions: PlatformOptions = PlatformOptions(),
-    input: Input = .none,
-    output: Output,
-    isolation: isolated (any Actor)? = #isolation,
-    body: ((Execution, AsyncBufferSequence) async throws -> Result)
-) async throws -> ExecutionResult<Result> where Output.OutputType == Void {
-    let error = SequenceOutput()
-    return try await Configuration(
-        executable: executable,
-        arguments: arguments,
-        environment: environment,
-        workingDirectory: workingDirectory,
-        platformOptions: platformOptions
-    ).run(
-        input: try input.createPipe(),
-        output: try output.createPipe(),
-        error: try error.createPipe()
-    ) { execution, inputIO, outputIO, errorIO in
-        var inputIOBox: TrackedPlatformDiskIO? = consume inputIO
-        var errorIOBox: TrackedPlatformDiskIO? = consume errorIO
-        return try await withThrowingTaskGroup(
-            of: Void.self,
-            returning: Result.self
-        ) { group in
-            var inputIOContainer: TrackedPlatformDiskIO? = inputIOBox.take()
-            group.addTask {
-                if let inputIO = inputIOContainer.take() {
-                    let writer = StandardInputWriter(diskIO: inputIO)
-                    try await input.write(with: writer)
-                    try await writer.finish()
-                }
-            }
-
-            // Body runs in the same isolation
-            let errorSequence = AsyncBufferSequence(diskIO: errorIOBox.take()!.consumeDiskIO())
-            let result = try await body(execution, errorSequence)
-            try await group.waitForAll()
-            return result
-        }
-    }
-}
-
-/// Run an executable with given parameters and a custom closure
-/// to manage the running subprocess' lifetime, write to its
-/// standard input, and stream its standard output.
-/// - Parameters:
-///   - executable: The executable to run.
-///   - arguments: The arguments to pass to the executable.
-///   - environment: The environment in which to run the executable.
-///   - workingDirectory: The working directory in which to run the executable.
-///   - platformOptions: The platform specific options to use
-///     when running the executable.
-///   - error: How to manager executable standard error.
-///   - isolation: the isolation context to run the body closure.
-///   - body: The custom execution body to manually control the running process
-/// - Returns an executableResult type containing the return value
-///     of the closure.
-public func run<Result, Error: OutputProtocol>(
-    _ executable: Executable,
-    arguments: Arguments = [],
-    environment: Environment = .inherit,
-    workingDirectory: FilePath? = nil,
-    platformOptions: PlatformOptions = PlatformOptions(),
-    error: Error = .discarded,
-    isolation: isolated (any Actor)? = #isolation,
-    body: ((Execution, StandardInputWriter, AsyncBufferSequence) async throws -> Result)
-) async throws -> ExecutionResult<Result> where Error.OutputType == Void {
-    let input = CustomWriteInput()
-    let output = SequenceOutput()
-    return try await Configuration(
-        executable: executable,
-        arguments: arguments,
-        environment: environment,
-        workingDirectory: workingDirectory,
-        platformOptions: platformOptions
-    )
-    .run(
-        input: try input.createPipe(),
-        output: try output.createPipe(),
-        error: try error.createPipe()
-    ) { execution, inputIO, outputIO, errorIO in
-        let writer = StandardInputWriter(diskIO: inputIO!)
-        let outputSequence = AsyncBufferSequence(diskIO: outputIO!.consumeDiskIO())
-        return try await body(execution, writer, outputSequence)
-    }
-}
-
-/// Run an executable with given parameters and a custom closure
-/// to manage the running subprocess' lifetime, write to its
-/// standard input, and stream its standard error.
-/// - Parameters:
-///   - executable: The executable to run.
-///   - arguments: The arguments to pass to the executable.
-///   - environment: The environment in which to run the executable.
-///   - workingDirectory: The working directory in which to run the executable.
-///   - platformOptions: The platform specific options to use
-///     when running the executable.
-///   - output: How to manager executable standard output.
-///   - isolation: the isolation context to run the body closure.
-///   - body: The custom execution body to manually control the running process
-/// - Returns an executableResult type containing the return value
-///     of the closure.
-public func run<Result, Output: OutputProtocol>(
-    _ executable: Executable,
-    arguments: Arguments = [],
-    environment: Environment = .inherit,
-    workingDirectory: FilePath? = nil,
-    platformOptions: PlatformOptions = PlatformOptions(),
-    output: Output,
-    isolation: isolated (any Actor)? = #isolation,
-    body: ((Execution, StandardInputWriter, AsyncBufferSequence) async throws -> Result)
-) async throws -> ExecutionResult<Result> where Output.OutputType == Void {
-    let input = CustomWriteInput()
-    let error = SequenceOutput()
-    return try await Configuration(
-        executable: executable,
-        arguments: arguments,
-        environment: environment,
-        workingDirectory: workingDirectory,
-        platformOptions: platformOptions
-    )
-    .run(
-        input: try input.createPipe(),
-        output: try output.createPipe(),
-        error: try error.createPipe()
-    ) { execution, inputIO, outputIO, errorIO in
-        let writer = StandardInputWriter(diskIO: inputIO!)
-        let errorSequence = AsyncBufferSequence(diskIO: errorIO!.consumeDiskIO())
-        return try await body(execution, writer, errorSequence)
-    }
-}
-
-/// Run an executable with given parameters and a custom closure
-/// to manage the running subprocess' lifetime, write to its
-/// standard input, and stream its standard output and standard error.
-/// - Parameters:
-///   - executable: The executable to run.
-///   - arguments: The arguments to pass to the executable.
-///   - environment: The environment in which to run the executable.
-///   - workingDirectory: The working directory in which to run the executable.
-///   - platformOptions: The platform specific options to use
-///     when running the executable.
-///   - isolation: the isolation context to run the body closure.
-///   - body: The custom execution body to manually control the running process
-/// - Returns an executableResult type containing the return value
-///     of the closure.
-public func run<Result>(
-    _ executable: Executable,
-    arguments: Arguments = [],
-    environment: Environment = .inherit,
-    workingDirectory: FilePath? = nil,
-    platformOptions: PlatformOptions = PlatformOptions(),
-    isolation: isolated (any Actor)? = #isolation,
-    body: (
-        (
-            Execution,
-            StandardInputWriter,
-            AsyncBufferSequence,
-            AsyncBufferSequence
-        ) async throws -> Result
-    )
-) async throws -> ExecutionResult<Result> {
-    let configuration = Configuration(
-        executable: executable,
-        arguments: arguments,
-        environment: environment,
-        workingDirectory: workingDirectory,
-        platformOptions: platformOptions
-    )
-    let input = CustomWriteInput()
-    let output = SequenceOutput()
-    let error = SequenceOutput()
-
-    return try await configuration.run(
-        input: try input.createPipe(),
-        output: try output.createPipe(),
-        error: try error.createPipe()
-    ) { execution, inputIO, outputIO, errorIO in
-        let writer = StandardInputWriter(diskIO: inputIO!)
-        let outputSequence = AsyncBufferSequence(diskIO: outputIO!.consumeDiskIO())
-        let errorSequence = AsyncBufferSequence(diskIO: errorIO!.consumeDiskIO())
-        return try await body(execution, writer, outputSequence, errorSequence)
-    }
-}
-
-// MARK: - Configuration Based
+#endif
 
 /// Run a `Configuration` asynchronously and returns
 /// a `CollectedResult` containing the output of the child process.
@@ -475,15 +447,15 @@ public func run<Result>(
 ///   - input: The input to send to the executable.
 ///   - output: The method to use for redirecting the standard output.
 ///   - error: The method to use for redirecting the standard error.
-/// - Returns a CollectedResult containing the result of the run.
+/// - Returns: a `CollectedResult` containing the result of the run.
 public func run<
     Input: InputProtocol,
     Output: OutputProtocol,
-    Error: OutputProtocol
+    Error: ErrorOutputProtocol
 >(
     _ configuration: Configuration,
     input: Input = .none,
-    output: Output = .string,
+    output: Output,
     error: Error = .discarded
 ) async throws -> CollectedResult<Output, Error> {
     typealias RunResult = (
@@ -491,22 +463,25 @@ public func run<
         standardOutput: Output.OutputType,
         standardError: Error.OutputType
     )
+    let inputPipe = try input.createPipe()
+    let outputPipe = try output.createPipe()
+    let errorPipe = try error.createPipe(from: outputPipe)
     let result = try await configuration.run(
-        input: try input.createPipe(),
-        output: try output.createPipe(),
-        error: try error.createPipe()
+        input: inputPipe,
+        output: outputPipe,
+        error: errorPipe
     ) { (execution, inputIO, outputIO, errorIO) -> RunResult in
         // Write input, capture output and error in parallel
-        var inputIOBox: TrackedPlatformDiskIO? = consume inputIO
-        var outputIOBox: TrackedPlatformDiskIO? = consume outputIO
-        var errorIOBox: TrackedPlatformDiskIO? = consume errorIO
+        var inputIOBox: IOChannel? = consume inputIO
+        var outputIOBox: IOChannel? = consume outputIO
+        var errorIOBox: IOChannel? = consume errorIO
         return try await withThrowingTaskGroup(
             of: OutputCapturingState<Output.OutputType, Error.OutputType>?.self,
             returning: RunResult.self
         ) { group in
-            var inputIOContainer: TrackedPlatformDiskIO? = inputIOBox.take()
-            var outputIOContainer: TrackedPlatformDiskIO? = outputIOBox.take()
-            var errorIOContainer: TrackedPlatformDiskIO? = errorIOBox.take()
+            var inputIOContainer: IOChannel? = inputIOBox.take()
+            var outputIOContainer: IOChannel? = outputIOBox.take()
+            var errorIOContainer: IOChannel? = errorIOBox.take()
             group.addTask {
                 if let writeFd = inputIOContainer.take() {
                     let writer = StandardInputWriter(diskIO: writeFd)
@@ -557,17 +532,267 @@ public func run<
     )
 }
 
+/// Run an executable with given `Configuration` and a custom closure
+/// to manage the running subprocess' lifetime.
+/// - Parameters:
+///   - configuration: The configuration to run.
+///   - input: The input to send to the executable.
+///   - output: How to manager executable standard output.
+///   - error: How to manager executable standard error.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns an executableResult type containing the return value
+///     of the closure.
+public func run<Result, Input: InputProtocol, Output: OutputProtocol, Error: ErrorOutputProtocol>(
+    _ configuration: Configuration,
+    input: Input = .none,
+    output: Output = .discarded,
+    error: Error = .discarded,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Error.OutputType == Void {
+    let inputPipe = try input.createPipe()
+    let outputPipe = try output.createPipe()
+    let errorPipe = try error.createPipe(from: outputPipe)
+    return try await configuration.run(
+        input: inputPipe,
+        output: outputPipe,
+        error: errorPipe
+    ) { execution, inputIO, outputIO, errorIO in
+        var inputIOBox: IOChannel? = consume inputIO
+        return try await withThrowingTaskGroup(
+            of: Void.self,
+            returning: Result.self
+        ) { group in
+            var inputIOContainer: IOChannel? = inputIOBox.take()
+            group.addTask {
+                if let inputIO = inputIOContainer.take() {
+                    let writer = StandardInputWriter(diskIO: inputIO)
+                    try await input.write(with: writer)
+                    try await writer.finish()
+                }
+            }
+
+            // Body runs in the same isolation
+            let result = try await body(execution)
+            try await group.waitForAll()
+            return result
+        }
+    }
+}
+
+/// Run an executable with given `Configuration` and a custom closure
+/// to manage the running subprocess' lifetime and stream its standard output.
+/// - Parameters:
+///   - configuration: The configuration to run.
+///   - input: The input to send to the executable.
+///   - error: How to manager executable standard error.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard output stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns an executableResult type containing the return value
+///     of the closure.
+public func run<Result, Input: InputProtocol, Error: ErrorOutputProtocol>(
+    _ configuration: Configuration,
+    input: Input = .none,
+    error: Error = .discarded,
+    preferredBufferSize: Int? = nil,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution, AsyncBufferSequence) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Error.OutputType == Void {
+    let output = SequenceOutput()
+    let inputPipe = try input.createPipe()
+    let outputPipe = try output.createPipe()
+    let errorPipe = try error.createPipe(from: outputPipe)
+    return try await configuration.run(
+        input: inputPipe,
+        output: outputPipe,
+        error: errorPipe
+    ) { execution, inputIO, outputIO, errorIO in
+        var inputIOBox: IOChannel? = consume inputIO
+        var outputIOBox: IOChannel? = consume outputIO
+        return try await withThrowingTaskGroup(
+            of: Void.self,
+            returning: Result.self
+        ) { group in
+            var inputIOContainer: IOChannel? = inputIOBox.take()
+            group.addTask {
+                if let inputIO = inputIOContainer.take() {
+                    let writer = StandardInputWriter(diskIO: inputIO)
+                    try await input.write(with: writer)
+                    try await writer.finish()
+                }
+            }
+
+            // Body runs in the same isolation
+            let outputSequence = AsyncBufferSequence(
+                diskIO: outputIOBox.take()!.consumeIOChannel(),
+                preferredBufferSize: preferredBufferSize
+            )
+            let result = try await body(execution, outputSequence)
+            try await group.waitForAll()
+            return result
+        }
+    }
+}
+
+/// Run an executable with given `Configuration` and a custom closure
+/// to manage the running subprocess' lifetime and stream its standard error.
+/// - Parameters:
+///   - configuration: The configuration to run.
+///   - input: The input to send to the executable.
+///   - output: How to manager executable standard output.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard error stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns an executableResult type containing the return value
+///     of the closure.
+public func run<Result, Input: InputProtocol, Output: OutputProtocol>(
+    _ configuration: Configuration,
+    input: Input = .none,
+    output: Output,
+    preferredBufferSize: Int? = nil,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution, AsyncBufferSequence) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Output.OutputType == Void {
+    let error = SequenceOutput()
+    return try await configuration.run(
+        input: try input.createPipe(),
+        output: try output.createPipe(),
+        error: try error.createPipe()
+    ) { execution, inputIO, outputIO, errorIO in
+        var inputIOBox: IOChannel? = consume inputIO
+        var errorIOBox: IOChannel? = consume errorIO
+        return try await withThrowingTaskGroup(
+            of: Void.self,
+            returning: Result.self
+        ) { group in
+            var inputIOContainer: IOChannel? = inputIOBox.take()
+            group.addTask {
+                if let inputIO = inputIOContainer.take() {
+                    let writer = StandardInputWriter(diskIO: inputIO)
+                    try await input.write(with: writer)
+                    try await writer.finish()
+                }
+            }
+
+            // Body runs in the same isolation
+            let errorSequence = AsyncBufferSequence(
+                diskIO: errorIOBox.take()!.consumeIOChannel(),
+                preferredBufferSize: preferredBufferSize
+            )
+            let result = try await body(execution, errorSequence)
+            try await group.waitForAll()
+            return result
+        }
+    }
+}
+
+/// Run an executable with given `Configuration` and a custom closure
+/// to manage the running subprocess' lifetime, write to its
+/// standard input, and stream its standard output.
+/// - Parameters:
+///   - configuration: The `Configuration` to run.
+///   - error: How to manager executable standard error.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard output stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns an executableResult type containing the return value
+///     of the closure.
+public func run<Result, Error: ErrorOutputProtocol>(
+    _ configuration: Configuration,
+    error: Error = .discarded,
+    preferredBufferSize: Int? = nil,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution, StandardInputWriter, AsyncBufferSequence) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Error.OutputType == Void {
+    let input = CustomWriteInput()
+    let output = SequenceOutput()
+    let inputPipe = try input.createPipe()
+    let outputPipe = try output.createPipe()
+    let errorPipe = try error.createPipe(from: outputPipe)
+    return try await configuration.run(
+        input: inputPipe,
+        output: outputPipe,
+        error: errorPipe
+    ) { execution, inputIO, outputIO, errorIO in
+        let writer = StandardInputWriter(diskIO: inputIO!)
+        let outputSequence = AsyncBufferSequence(
+            diskIO: outputIO!.consumeIOChannel(),
+            preferredBufferSize: preferredBufferSize
+        )
+        return try await body(execution, writer, outputSequence)
+    }
+}
+
+/// Run an executable with given `Configuration` and a custom closure
+/// to manage the running subprocess' lifetime, write to its
+/// standard input, and stream its standard error.
+/// - Parameters:
+///   - configuration: The `Configuration` to run.
+///   - output: How to manager executable standard output.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard error stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
+///   - isolation: the isolation context to run the body closure.
+///   - body: The custom execution body to manually control the running process
+/// - Returns an executableResult type containing the return value
+///     of the closure.
+public func run<Result, Output: OutputProtocol>(
+    _ configuration: Configuration,
+    output: Output,
+    preferredBufferSize: Int? = nil,
+    isolation: isolated (any Actor)? = #isolation,
+    body: ((Execution, StandardInputWriter, AsyncBufferSequence) async throws -> Result)
+) async throws -> ExecutionResult<Result> where Output.OutputType == Void {
+    let input = CustomWriteInput()
+    let error = SequenceOutput()
+    return try await configuration.run(
+        input: try input.createPipe(),
+        output: try output.createPipe(),
+        error: try error.createPipe()
+    ) { execution, inputIO, outputIO, errorIO in
+        let writer = StandardInputWriter(diskIO: inputIO!)
+        let errorSequence = AsyncBufferSequence(
+            diskIO: errorIO!.consumeIOChannel(),
+            preferredBufferSize: preferredBufferSize
+        )
+        return try await body(execution, writer, errorSequence)
+    }
+}
+
 /// Run an executable with given parameters specified by a `Configuration`
+/// and a custom closure to manage the running subprocess' lifetime, write to its
+/// standard input, and stream its standard output and standard error.
 /// - Parameters:
 ///   - configuration: The `Subprocess` configuration to run.
+///   - preferredBufferSize: The preferred size in bytes for the buffer used when reading
+///     from the subprocess's standard output and error stream. If `nil`, uses the system page size
+///     as the default buffer size. Larger buffer sizes may improve performance for
+///     subprocesses that produce large amounts of output, while smaller buffer sizes
+///     may reduce memory usage and improve responsiveness for interactive applications.
 ///   - isolation: the isolation context to run the body closure.
 ///   - body: The custom configuration body to manually control
 ///       the running process, write to its standard input, stream
-///       its standard output and standard error.
-/// - Returns an executableResult type containing the return value
-///     of the closure.
+///       the standard output and standard error.
+/// - Returns: an `ExecutableResult` type containing the return value of the closure.
 public func run<Result>(
     _ configuration: Configuration,
+    preferredBufferSize: Int? = nil,
     isolation: isolated (any Actor)? = #isolation,
     body: ((Execution, StandardInputWriter, AsyncBufferSequence, AsyncBufferSequence) async throws -> Result)
 ) async throws -> ExecutionResult<Result> {
@@ -580,177 +805,14 @@ public func run<Result>(
         error: try error.createPipe()
     ) { execution, inputIO, outputIO, errorIO in
         let writer = StandardInputWriter(diskIO: inputIO!)
-        let outputSequence = AsyncBufferSequence(diskIO: outputIO!.consumeDiskIO())
-        let errorSequence = AsyncBufferSequence(diskIO: errorIO!.consumeDiskIO())
+        let outputSequence = AsyncBufferSequence(
+            diskIO: outputIO!.consumeIOChannel(),
+            preferredBufferSize: preferredBufferSize
+        )
+        let errorSequence = AsyncBufferSequence(
+            diskIO: errorIO!.consumeIOChannel(),
+            preferredBufferSize: preferredBufferSize
+        )
         return try await body(execution, writer, outputSequence, errorSequence)
     }
 }
-
-// MARK: - Detached
-
-/// Run an executable with given parameters and return its process
-/// identifier immediately without monitoring the state of the
-/// subprocess nor waiting until it exits.
-///
-/// This method is useful for launching subprocesses that outlive their
-/// parents (for example, daemons and trampolines).
-///
-/// - Parameters:
-///   - executable: The executable to run.
-///   - arguments: The arguments to pass to the executable.
-///   - environment: The environment to use for the process.
-///   - workingDirectory: The working directory for the process.
-///   - platformOptions: The platform specific options to use for the process.
-///   - input: A file descriptor to bind to the subprocess' standard input.
-///   - output: A file descriptor to bind to the subprocess' standard output.
-///   - error: A file descriptor to bind to the subprocess' standard error.
-/// - Returns: the process identifier for the subprocess.
-public func runDetached(
-    _ executable: Executable,
-    arguments: Arguments = [],
-    environment: Environment = .inherit,
-    workingDirectory: FilePath? = nil,
-    platformOptions: PlatformOptions = PlatformOptions(),
-    input: FileDescriptor? = nil,
-    output: FileDescriptor? = nil,
-    error: FileDescriptor? = nil
-) throws -> ProcessIdentifier {
-    let config: Configuration = Configuration(
-        executable: executable,
-        arguments: arguments,
-        environment: environment,
-        workingDirectory: workingDirectory,
-        platformOptions: platformOptions
-    )
-    return try runDetached(config, input: input, output: output, error: error)
-}
-
-/// Run an executable with given configuration and return its process
-/// identifier immediately without monitoring the state of the
-/// subprocess nor waiting until it exits.
-///
-/// This method is useful for launching subprocesses that outlive their
-/// parents (for example, daemons and trampolines).
-///
-/// - Parameters:
-///   - configuration: The `Subprocess` configuration to run.
-///   - input: A file descriptor to bind to the subprocess' standard input.
-///   - output: A file descriptor to bind to the subprocess' standard output.
-///   - error: A file descriptor to bind to the subprocess' standard error.
-/// - Returns: the process identifier for the subprocess.
-public func runDetached(
-    _ configuration: Configuration,
-    input: FileDescriptor? = nil,
-    output: FileDescriptor? = nil,
-    error: FileDescriptor? = nil
-) throws -> ProcessIdentifier {
-    switch (input, output, error) {
-    case (.none, .none, .none):
-        let processInput = NoInput()
-        let processOutput = DiscardedOutput()
-        let processError = DiscardedOutput()
-        return try configuration.spawn(
-            withInput: try processInput.createPipe(),
-            outputPipe: try processOutput.createPipe(),
-            errorPipe: try processError.createPipe()
-        ).execution.processIdentifier
-    case (.none, .none, .some(let errorFd)):
-        let processInput = NoInput()
-        let processOutput = DiscardedOutput()
-        let processError = FileDescriptorOutput(
-            fileDescriptor: errorFd,
-            closeAfterSpawningProcess: false
-        )
-        return try configuration.spawn(
-            withInput: try processInput.createPipe(),
-            outputPipe: try processOutput.createPipe(),
-            errorPipe: try processError.createPipe()
-        ).execution.processIdentifier
-    case (.none, .some(let outputFd), .none):
-        let processInput = NoInput()
-        let processOutput = FileDescriptorOutput(
-            fileDescriptor: outputFd, closeAfterSpawningProcess: false
-        )
-        let processError = DiscardedOutput()
-        return try configuration.spawn(
-            withInput: try processInput.createPipe(),
-            outputPipe: try processOutput.createPipe(),
-            errorPipe: try processError.createPipe()
-        ).execution.processIdentifier
-    case (.none, .some(let outputFd), .some(let errorFd)):
-        let processInput = NoInput()
-        let processOutput = FileDescriptorOutput(
-            fileDescriptor: outputFd,
-            closeAfterSpawningProcess: false
-        )
-        let processError = FileDescriptorOutput(
-            fileDescriptor: errorFd,
-            closeAfterSpawningProcess: false
-        )
-        return try configuration.spawn(
-            withInput: try processInput.createPipe(),
-            outputPipe: try processOutput.createPipe(),
-            errorPipe: try processError.createPipe()
-        ).execution.processIdentifier
-    case (.some(let inputFd), .none, .none):
-        let processInput = FileDescriptorInput(
-            fileDescriptor: inputFd,
-            closeAfterSpawningProcess: false
-        )
-        let processOutput = DiscardedOutput()
-        let processError = DiscardedOutput()
-        return try configuration.spawn(
-            withInput: try processInput.createPipe(),
-            outputPipe: try processOutput.createPipe(),
-            errorPipe: try processError.createPipe()
-        ).execution.processIdentifier
-    case (.some(let inputFd), .none, .some(let errorFd)):
-        let processInput = FileDescriptorInput(
-            fileDescriptor: inputFd, closeAfterSpawningProcess: false
-        )
-        let processOutput = DiscardedOutput()
-        let processError = FileDescriptorOutput(
-            fileDescriptor: errorFd,
-            closeAfterSpawningProcess: false
-        )
-        return try configuration.spawn(
-            withInput: try processInput.createPipe(),
-            outputPipe: try processOutput.createPipe(),
-            errorPipe: try processError.createPipe()
-        ).execution.processIdentifier
-    case (.some(let inputFd), .some(let outputFd), .none):
-        let processInput = FileDescriptorInput(
-            fileDescriptor: inputFd,
-            closeAfterSpawningProcess: false
-        )
-        let processOutput = FileDescriptorOutput(
-            fileDescriptor: outputFd,
-            closeAfterSpawningProcess: false
-        )
-        let processError = DiscardedOutput()
-        return try configuration.spawn(
-            withInput: try processInput.createPipe(),
-            outputPipe: try processOutput.createPipe(),
-            errorPipe: try processError.createPipe()
-        ).execution.processIdentifier
-    case (.some(let inputFd), .some(let outputFd), .some(let errorFd)):
-        let processInput = FileDescriptorInput(
-            fileDescriptor: inputFd,
-            closeAfterSpawningProcess: false
-        )
-        let processOutput = FileDescriptorOutput(
-            fileDescriptor: outputFd,
-            closeAfterSpawningProcess: false
-        )
-        let processError = FileDescriptorOutput(
-            fileDescriptor: errorFd,
-            closeAfterSpawningProcess: false
-        )
-        return try configuration.spawn(
-            withInput: try processInput.createPipe(),
-            outputPipe: try processOutput.createPipe(),
-            errorPipe: try processError.createPipe()
-        ).execution.processIdentifier
-    }
-}
-

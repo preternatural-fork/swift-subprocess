@@ -9,15 +9,34 @@
 //
 //===----------------------------------------------------------------------===//
 
+// swift-format-ignore-file
+
 #if canImport(Darwin) || canImport(Glibc) || canImport(Android) || canImport(Musl)
 @preconcurrency internal import Dispatch
 #endif
 
-
 extension AsyncBufferSequence {
     /// A immutable collection of bytes
     public struct Buffer: Sendable {
-        #if os(Windows)
+        #if SUBPROCESS_ASYNCIO_DISPATCH
+        // We need to keep the backingData alive while Slice is alive
+        internal let backingData: DispatchData
+        internal let data: DispatchData.Region
+
+        internal init(data: DispatchData.Region, backingData: DispatchData) {
+            self.data = data
+            self.backingData = backingData
+        }
+
+        internal static func createFrom(_ data: DispatchData) -> [Buffer] {
+            let slices = data.regions
+            // In most (all?) cases data should only have one slice
+            if _fastPath(slices.count == 1) {
+                return [.init(data: slices[0], backingData: data)]
+            }
+            return slices.map { .init(data: $0, backingData: data) }
+        }
+        #else
         internal let data: [UInt8]
 
         internal init(data: [UInt8]) {
@@ -27,25 +46,7 @@ extension AsyncBufferSequence {
         internal static func createFrom(_ data: [UInt8]) -> [Buffer] {
             return [.init(data: data)]
         }
-        #else
-        // We need to keep the backingData alive while _ContiguousBufferView is alive
-        internal let backingData: DispatchData
-        internal let data: DispatchData._ContiguousBufferView
-
-        internal init(data: DispatchData._ContiguousBufferView, backingData: DispatchData) {
-            self.data = data
-            self.backingData = backingData
-        }
-
-        internal static func createFrom(_ data: DispatchData) -> [Buffer] {
-            let slices = data.contiguousBufferViews
-            // In most (all?) cases data should only have one slice
-            if _fastPath(slices.count == 1) {
-                return [.init(data: slices[0], backingData: data)]
-            }
-            return slices.map{ .init(data: $0, backingData: data) }
-        }
-        #endif
+        #endif // SUBPROCESS_ASYNCIO_DISPATCH
     }
 }
 
@@ -66,11 +67,10 @@ extension AsyncBufferSequence.Buffer {
 extension AsyncBufferSequence.Buffer {
     /// Access the raw bytes stored in this buffer
     /// - Parameter body: A closure with an `UnsafeRawBufferPointer` parameter that
-    ///   points to the contiguous storage for the type. If no such storage exists,
-    ///   the method creates it. If body has a return value, this method also returns
-    ///   that value. The argument is valid only for the duration of the
-    ///   closure’s SequenceOutput.
-    /// - Returns: The return value, if any, of the body closure parameter.
+    ///   points to the contiguous storage for the buffer. If no such storage exists,
+    ///   the method creates it. The argument is valid only for the duration of the
+    ///   closure's execution.
+    /// - Returns: The return value of the body closure.
     public func withUnsafeBytes<ResultType>(
         _ body: (UnsafeRawBufferPointer) throws -> ResultType
     ) rethrows -> ResultType {
@@ -78,6 +78,7 @@ extension AsyncBufferSequence.Buffer {
     }
 
     #if SubprocessSpan
+    // swift-format-ignore
     // Access the storage backing this Buffer
     public var bytes: RawSpan {
         @lifetime(borrow self)
@@ -87,30 +88,50 @@ extension AsyncBufferSequence.Buffer {
             return _overrideLifetime(of: bytes, to: self)
         }
     }
-    #endif  // SubprocessSpan
+    #endif // SubprocessSpan
 }
 
 // MARK: - Hashable, Equatable
 extension AsyncBufferSequence.Buffer: Equatable, Hashable {
-    #if os(Windows)
-    // Compiler generated conformances
-    #else
+    #if SUBPROCESS_ASYNCIO_DISPATCH
+    /// Returns a Boolean value that indicates whether two buffers are equal.
     public static func == (lhs: AsyncBufferSequence.Buffer, rhs: AsyncBufferSequence.Buffer) -> Bool {
-        return lhs.data.elementsEqual(rhs.data)
+        return lhs.data == rhs.data
     }
 
+    /// Hashes the essential components of this value by feeding them into the given hasher.
     public func hash(into hasher: inout Hasher) {
-        self.data.withUnsafeBytes { ptr in
-            hasher.combine(bytes: ptr)
-        }
+        return self.data.hash(into: &hasher)
     }
     #endif
+    // else Compiler generated conformances
 }
 
-// MARK: - DispatchData.Block
-#if canImport(Darwin) || canImport(Glibc) || canImport(Android) || canImport(Musl)
+#if SUBPROCESS_ASYNCIO_DISPATCH
+extension DispatchData.Region {
+    static func == (lhs: DispatchData.Region, rhs: DispatchData.Region) -> Bool {
+        return lhs.withUnsafeBytes { lhsBytes in
+            return rhs.withUnsafeBytes { rhsBytes in
+                return lhsBytes.elementsEqual(rhsBytes)
+            }
+        }
+    }
+
+    internal func hash(into hasher: inout Hasher) {
+        return self.withUnsafeBytes { ptr in
+            return hasher.combine(bytes: ptr)
+        }
+    }
+}
+#if !canImport(Darwin) || !SubprocessFoundation
+/// `DispatchData.Region` is defined in Foundation, but we can't depend on Foundation when the SubprocessFoundation trait is disabled.
 extension DispatchData {
-    /// Unfortunately `DispatchData.Region` is not available on Linux, hence our own wrapper
+    typealias Region = _ContiguousBufferView
+
+    var regions: [Region] {
+        contiguousBufferViews
+    }
+
     internal struct _ContiguousBufferView: @unchecked Sendable, RandomAccessCollection {
         typealias Element = UInt8
 
@@ -142,5 +163,5 @@ extension DispatchData {
         return slices
     }
 }
-
+#endif
 #endif

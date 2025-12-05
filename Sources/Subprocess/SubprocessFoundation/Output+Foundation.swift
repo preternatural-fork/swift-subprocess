@@ -20,17 +20,20 @@ import FoundationEssentials
 #endif
 
 /// A concrete `Output` type for subprocesses that collects output
-/// from the subprocess as `Data`. This option must be used with
-/// the `run()` method that returns a `CollectedResult`
-public struct DataOutput: OutputProtocol {
+/// from the subprocess as data.
+public struct DataOutput: OutputProtocol, ErrorOutputProtocol {
+    /// The output type for this output option
     public typealias OutputType = Data
+    /// The maximum number of bytes to collect.
     public let maxSize: Int
 
     #if SubprocessSpan
+    /// Create data from a raw span.
     public func output(from span: RawSpan) throws -> Data {
         return Data(span)
     }
     #else
+    /// Create a data from sequence of 8-bit unsigned integers.
     public func output(from buffer: some Sequence<UInt8>) throws -> Data {
         return Data(buffer)
     }
@@ -43,13 +46,8 @@ public struct DataOutput: OutputProtocol {
 
 extension OutputProtocol where Self == DataOutput {
     /// Create a `Subprocess` output that collects output as `Data`
-    /// up to 128kb.
-    public static var data: Self {
-        return .data(limit: 128 * 1024)
-    }
-
-    /// Create a `Subprocess` output that collects output as `Data`
-    /// with given max number of bytes to collect.
+    /// with given buffer limit in bytes. Subprocess throws an error
+    /// if the child process emits more bytes than the limit.
     public static func data(limit: Int) -> Self {
         return .init(limit: limit)
     }
@@ -63,17 +61,4 @@ extension Data {
     }
 }
 
-// MARK: - Workarounds
-#if SubprocessSpan
-extension OutputProtocol {
-    @_disfavoredOverload
-    public func output(from data: some DataProtocol) throws -> OutputType {
-        // FIXME: remove workaround for
-        // rdar://143992296
-        // https://github.com/swiftlang/swift-subprocess/issues/3
-        return try self.output(from: data.bytes)
-    }
-}
-#endif
-
-#endif  // SubprocessFoundation
+#endif // SubprocessFoundation

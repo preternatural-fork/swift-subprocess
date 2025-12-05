@@ -17,7 +17,7 @@ import Foundation
 #else
 // On other platforms prefer FoundationEssentials
 import FoundationEssentials
-#endif  // canImport(Darwin)
+#endif // canImport(Darwin)
 
 #if canImport(System)
 @preconcurrency import System
@@ -27,11 +27,12 @@ import FoundationEssentials
 
 internal import Dispatch
 
-/// A concrete `Input` type for subprocesses that reads input
-/// from a given `Data`.
+/// A concrete input type for subprocesses that reads input from data.
 public struct DataInput: InputProtocol {
     private let data: Data
 
+    /// Asynchronously write the input to the subprocess using the
+    /// write file descriptor.
     public func write(with writer: StandardInputWriter) async throws {
         _ = try await writer.write(self.data)
     }
@@ -41,13 +42,15 @@ public struct DataInput: InputProtocol {
     }
 }
 
-/// A concrete `Input` type for subprocesses that accepts input
-/// from a specified sequence of `Data`.
+/// A concrete input type for subprocesses that accepts input from
+/// a specified sequence of data.
 public struct DataSequenceInput<
     InputSequence: Sequence & Sendable
 >: InputProtocol where InputSequence.Element == Data {
     private let sequence: InputSequence
 
+    /// Asynchronously write the input to the subprocess using the
+    /// write file descriptor.
     public func write(with writer: StandardInputWriter) async throws {
         var buffer = Data()
         for chunk in self.sequence {
@@ -72,6 +75,8 @@ public struct DataAsyncSequenceInput<
         _ = try await writer.write(chunk)
     }
 
+    /// Asynchronously write the input to the subprocess using the
+    /// write file descriptor.
     public func write(with writer: StandardInputWriter) async throws {
         for try await chunk in self.sequence {
             try await self.writeChunk(chunk, with: writer)
@@ -111,7 +116,7 @@ extension StandardInputWriter {
     public func write(
         _ data: Data
     ) async throws -> Int {
-        return try await self.diskIO.write(data)
+        return try await AsyncIO.shared.write(data, to: self.diskIO)
     }
 
     /// Write a AsyncSequence of Data to the standard input of the subprocess.
@@ -128,35 +133,11 @@ extension StandardInputWriter {
     }
 }
 
-#if os(Windows)
-extension TrackedFileDescriptor {
+#if SUBPROCESS_ASYNCIO_DISPATCH
+extension AsyncIO {
     internal func write(
-        _ data: Data
-    ) async throws -> Int {
-        let fileDescriptor = self.fileDescriptor
-        return try await withCheckedThrowingContinuation { continuation in
-            // TODO: Figure out a better way to asynchronously write
-            DispatchQueue.global(qos: .userInitiated).async {
-                data.withUnsafeBytes {
-                    Self.write(
-                        $0,
-                        to: fileDescriptor
-                    ) { writtenLength, error in
-                        if let error = error {
-                            continuation.resume(throwing: error)
-                        } else {
-                            continuation.resume(returning: writtenLength)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-#else
-extension TrackedDispatchIO {
-    internal func write(
-        _ data: Data
+        _ data: Data,
+        to diskIO: borrowing IOChannel
     ) async throws -> Int {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int, any Error>) in
             let dispatchData = data.withUnsafeBytes {
@@ -170,7 +151,7 @@ extension TrackedDispatchIO {
                     )
                 )
             }
-            self.write(dispatchData) { writtenLength, error in
+            self.write(dispatchData, to: diskIO) { writtenLength, error in
                 if let error = error {
                     continuation.resume(throwing: error)
                 } else {
@@ -180,6 +161,17 @@ extension TrackedDispatchIO {
         }
     }
 }
-#endif // os(Windows)
+#else
+extension Data: AsyncIO._ContiguousBytes {}
 
-#endif  // SubprocessFoundation
+extension AsyncIO {
+    internal func write(
+        _ data: Data,
+        to diskIO: borrowing IOChannel
+    ) async throws -> Int {
+        return try await self._write(data, to: diskIO)
+    }
+}
+#endif // SUBPROCESS_ASYNCIO_DISPATCH
+
+#endif // SubprocessFoundation

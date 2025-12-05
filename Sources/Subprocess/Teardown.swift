@@ -20,7 +20,7 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #elseif canImport(WinSDK)
-import WinSDK
+@preconcurrency import WinSDK
 #endif
 
 /// A step in the graceful shutdown teardown sequence.
@@ -52,7 +52,7 @@ public struct TeardownStep: Sendable, Hashable {
             )
         )
     }
-    #endif  // !os(Windows)
+    #endif // !os(Windows)
 
     /// Attempt to perform a graceful shutdown and allows
     /// `allowedDurationToNextStep` for the process to exit
@@ -78,15 +78,8 @@ extension Execution {
     /// Teardown sequence always ends with a `.kill` signal
     /// - Parameter sequence: The  steps to perform.
     public func teardown(using sequence: some Sequence<TeardownStep> & Sendable) async {
-        await Self.runTeardownSequence(sequence, on: self.processIdentifier)
-    }
-
-    internal static func teardown(
-        using sequence: some Sequence<TeardownStep> & Sendable,
-        on processIdentifier: ProcessIdentifier
-    ) async {
         await withUncancelledTask {
-            await Self.runTeardownSequence(sequence, on: processIdentifier)
+            await runTeardownSequence(sequence)
         }
     }
 }
@@ -98,25 +91,10 @@ internal enum TeardownStepCompletion {
 }
 
 extension Execution {
-    internal static func gracefulShutDown(
-        _ processIdentifier: ProcessIdentifier,
+    internal func gracefulShutDown(
         allowedDurationToNextStep duration: Duration
     ) async {
         #if os(Windows)
-        guard
-            let processHandle = OpenProcess(
-                DWORD(PROCESS_QUERY_INFORMATION | SYNCHRONIZE),
-                false,
-                processIdentifier.value
-            )
-        else {
-            // Nothing more we can do
-            return
-        }
-        defer {
-            CloseHandle(processHandle)
-        }
-
         // 1. Attempt to send WM_CLOSE to the main window
         if _subprocess_windows_send_vm_close(
             processIdentifier.value
@@ -148,20 +126,22 @@ extension Execution {
         // Send SIGTERM
         try? self.send(
             signal: .terminate,
-            to: processIdentifier,
             toProcessGroup: false
         )
         #endif
     }
 
-    internal static func runTeardownSequence(
-        _ sequence: some Sequence<TeardownStep> & Sendable,
-        on processIdentifier: ProcessIdentifier
+    internal func runTeardownSequence(
+        _ sequence: some Sequence<TeardownStep> & Sendable
     ) async {
         // First insert the `.kill` step
         let finalSequence = sequence + [TeardownStep(storage: .kill)]
         for step in finalSequence {
             let stepCompletion: TeardownStepCompletion
+            guard self.isPotentiallyStillAlive() else {
+                // Early return since the process has already exited
+                return
+            }
 
             switch step.storage {
             case .gracefulShutDown(let allowedDuration):
@@ -177,7 +157,6 @@ extension Execution {
                         }
                     }
                     await self.gracefulShutDown(
-                        processIdentifier,
                         allowedDurationToNextStep: allowedDuration
                     )
                     return await group.next()!
@@ -195,18 +174,17 @@ extension Execution {
                             return .processHasExited
                         }
                     }
-                    try? self.send(signal: signal, to: processIdentifier, toProcessGroup: false)
+                    try? self.send(signal: signal, toProcessGroup: false)
                     return await group.next()!
                 }
-            #endif  // !os(Windows)
+            #endif // !os(Windows)
             case .kill:
                 #if os(Windows)
                 try? self.terminate(
-                    processIdentifier,
                     withExitCode: 0
                 )
                 #else
-                try? self.send(signal: .kill, to: processIdentifier, toProcessGroup: false)
+                try? self.send(signal: .kill, toProcessGroup: false)
                 #endif
                 stepCompletion = .killedTheProcess
             }
@@ -219,6 +197,17 @@ extension Execution {
                 break
             }
         }
+    }
+
+    private func isPotentiallyStillAlive() -> Bool {
+        // Non-blockingly check whether the current execution has already exited
+        // Note here we do NOT want to reap the exit status because we are still
+        // running monitorProcessTermination()
+        #if os(Windows)
+        return WaitForSingleObject(self.processIdentifier.processDescriptor, 0) == WAIT_TIMEOUT
+        #else
+        return kill(self.processIdentifier.value, 0) == 0
+        #endif
     }
 }
 

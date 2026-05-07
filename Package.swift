@@ -22,8 +22,8 @@ dep.append(
 var defaultTraits: Set<String> = ["SubprocessFoundation"]
 
 #if compiler(>=6.2)
-// Enable SubprocessSpan when Span is available.
-defaultTraits.insert("SubprocessSpan")
+// Keep SubprocessSpan opt-in until the Xcode 26/macOS Sequoia runtime crash is resolved.
+// defaultTraits.insert("SubprocessSpan")
 #endif
 
 let packageSwiftSettings: [SwiftSetting] = [

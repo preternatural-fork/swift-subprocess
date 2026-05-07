@@ -12,7 +12,7 @@ To use `Subprocess` in a [SwiftPM](https://swift.org/package-manager/) project, 
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/swiftlang/swift-subprocess.git", branch: "main")
+    .package(url: "https://github.com/preternatural-fork/swift-subprocess.git", from: "0.4.1")
 ]
 ```
 Then, add the `Subprocess` module to your target dependencies:
@@ -29,7 +29,7 @@ Then, add the `Subprocess` module to your target dependencies:
 `Subprocess` offers two [package traits](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0450-swiftpm-package-traits.md):
 
 - `SubprocessFoundation`: includes a dependency on `Foundation` and adds extensions on Foundation types like `Data`. This trait is enabled by default.
-- `SubprocessSpan`: makes Subprocess's API, mainly `OutputProtocol`, `RawSpan`-based. This trait is enabled whenever `RawSpan` is available and should only be disabled when `RawSpan` is not available.
+- `SubprocessSpan`: makes Subprocess's API, mainly `OutputProtocol`, `RawSpan`-based. In this fork it is available but not enabled by default while the Xcode 26/macOS Sequoia runtime crash is unresolved.
 
 Please find the API proposal [here](https://github.com/swiftlang/swift-foundation/blob/main/Proposals/0007-swift-subprocess.md).
 

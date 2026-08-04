@@ -3,18 +3,10 @@
 
 import PackageDescription
 
-let systemDependency: Package.Dependency
-#if compiler(>=6.3.2)
-systemDependency = .package(
-    url: "https://github.com/swift-precompiled/swift-system.git",
-    from: "1.5.0"
-)
-#else
-systemDependency = .package(
+let systemDependency: Package.Dependency = .package(
     url: "https://github.com/apple/swift-system",
     from: "1.5.0"
 )
-#endif
 
 var dep: [Package.Dependency] = [
     systemDependency
